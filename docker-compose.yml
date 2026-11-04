@@ -1,0 +1,63 @@
+services:
+  sensor:
+    build: ./sensor
+    container_name: sensor
+    networks: [shipnet]
+    environment:
+      - CONTROLLER_HOST=controller
+      - CONTROLLER_PORT=10110   # NMEA UDP
+    # OpenCPN 등 호스트 PC에서 NMEA를 받고 싶으면 아래 주석 해제
+    # ports:
+    #   - "10110:10110/udp"
+
+  controller:
+    build: ./controller
+    container_name: controller
+    networks: [shipnet]
+    depends_on: [steering, broker]
+    environment:
+      - NMEA_PORT=10110
+      - STEERING_HOST=steering
+      - STEERING_PORT=5020      # Modbus TCP
+      - BROKER_HOST=broker
+      - BROKER_PORT=1883
+
+  steering:
+    build: ./steering
+    container_name: steering
+    networks: [shipnet]
+    # 조타 서버. 기본은 내부 전용. 공격 실습 때 호스트에서 접근하려면 주석 해제
+    # ports:
+    #   - "5020:5020"
+
+  broker:
+    image: eclipse-mosquitto:2
+    container_name: broker
+    networks: [shipnet]
+    volumes:
+      - ./roc/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    # ports:
+    #   - "1883:1883"
+
+  roc:
+    build: ./roc
+    container_name: roc
+    networks: [shipnet]
+    depends_on: [broker]
+    environment:
+      - BROKER_HOST=broker
+      - BROKER_PORT=1883
+    ports:
+      - "8080:8080"             # 대시보드: http://localhost:8080
+
+  # 공격자 컨테이너는 3차 발표 때 사용. 평소엔 띄우지 않음.
+  # 실행: docker compose run --rm attacker python gps_spoof.py
+  attacker:
+    build: ./attacker
+    container_name: attacker
+    networks: [shipnet]
+    profiles: [attack]
+
+networks:
+  shipnet:
+    driver: bridge
