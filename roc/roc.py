@@ -4,7 +4,8 @@
 - MQTT로 선박 상태(ship/<id>/status)를 구독해 최신 상태를 보관한다.
 - http://localhost:8080 에서 지도 기반 관제 화면(static/index.html)을 보여준다.
 - 화면은 /api/state 를 0.5초마다 불러 배 위치·항적·타각을 갱신한다.
-- 여러 척이 같은 브로커에 보고하면 자동으로 모두 표시된다.
+- 화면의 조종 패널은 /api/command 로 명령을 보내고, 서버가 MQTT(ship/<id>/command)로 발행한다.
+  → 운항자가 지도를 클릭해 목적지를 바꾸거나, 긴급정지·자율복귀를 시킬 수 있다.
 """
 import os
 import json
@@ -12,7 +13,7 @@ import time
 import threading
 
 import paho.mqtt.client as mqtt
-from flask import Flask, jsonify, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory
 
 BROKER_HOST = os.environ.get("BROKER_HOST", "broker")
 BROKER_PORT = int(os.environ.get("BROKER_PORT", "1883"))
@@ -22,6 +23,9 @@ received_at = {}     # ship_id -> ROC가 마지막으로 받은 시각
 lock = threading.Lock()
 
 app = Flask(__name__, static_folder="static")
+
+# 명령 발행용 MQTT 클라이언트 (구독용과 분리)
+pub = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 
 
 def on_message(client, userdata, msg):
@@ -53,7 +57,20 @@ def mqtt_thread():
             time.sleep(2)
 
 
+def start_publisher():
+    for _ in range(30):
+        try:
+            pub.connect(BROKER_HOST, BROKER_PORT, 60)
+            pub.loop_start()
+            print("[roc] 명령 발행 클라이언트 준비 완료", flush=True)
+            return
+        except Exception:
+            time.sleep(1)
+    print("[roc] 명령 발행 클라이언트 연결 실패", flush=True)
+
+
 threading.Thread(target=mqtt_thread, daemon=True).start()
+start_publisher()
 
 
 @app.route("/")
@@ -72,6 +89,28 @@ def api_state():
             item["age"] = round(now - received_at.get(ship_id, 0), 1)  # 마지막 수신 후 경과(초)
             ships.append(item)
     return jsonify({"ships": ships, "server_time": now})
+
+
+@app.route("/api/command", methods=["POST"])
+def api_command():
+    """화면 조종 패널 → MQTT 명령 발행. cmd: goto|stop|resume"""
+    data = request.get_json(force=True, silent=True) or {}
+    ship_id = data.get("ship_id", "ship_a")
+    cmd = data.get("cmd")
+    if cmd not in ("goto", "stop", "resume"):
+        return jsonify({"ok": False, "error": "unknown cmd"}), 400
+
+    payload = {"cmd": cmd, "source": "ROC"}
+    if cmd == "goto":
+        try:
+            payload["lat"] = float(data["lat"])
+            payload["lon"] = float(data["lon"])
+        except Exception:
+            return jsonify({"ok": False, "error": "goto needs lat/lon"}), 400
+
+    pub.publish(f"ship/{ship_id}/command", json.dumps(payload))
+    print(f"[roc] 명령 발행 → {ship_id}: {payload}", flush=True)
+    return jsonify({"ok": True, "sent": payload})
 
 
 if __name__ == "__main__":
