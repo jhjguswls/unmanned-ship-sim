@@ -1,15 +1,22 @@
 services:
+  # 선박 물리 모델 + 항해 센서 (GPS/선수방위 NMEA 송출)
   sensor:
     build: ./sensor
     container_name: sensor
     networks: [shipnet]
+    depends_on: [steering]
     environment:
       - CONTROLLER_HOST=controller
-      - CONTROLLER_PORT=10110   # NMEA UDP
-    # OpenCPN 등 호스트 PC에서 NMEA를 받고 싶으면 아래 주석 해제
-    # ports:
-    #   - "10110:10110/udp"
+      - CONTROLLER_PORT=10110          # NMEA UDP
+      - STEERING_HOST=steering
+      - STEERING_PORT=5020             # 타각·rpm 읽기
+      - OPENCPN_HOST=host.docker.internal   # 내 PC의 OpenCPN으로도 NMEA 송출 (안 쓰면 비워두기)
+      - OPENCPN_PORT=10110
+      - SIM_SPEED=10                   # 시뮬레이션 배속
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
+  # 자율운항 제어기 (경유지 추종 → 타각 명령)
   controller:
     build: ./controller
     container_name: controller
@@ -18,18 +25,21 @@ services:
     environment:
       - NMEA_PORT=10110
       - STEERING_HOST=steering
-      - STEERING_PORT=5020      # Modbus TCP
+      - STEERING_PORT=5020             # Modbus TCP
       - BROKER_HOST=broker
       - BROKER_PORT=1883
+      - SHIP_ID=ship_a
 
+  # 조타·추진 (Modbus TCP 서버, 인증 없음 = 의도된 취약점)
   steering:
     build: ./steering
     container_name: steering
     networks: [shipnet]
-    # 조타 서버. 기본은 내부 전용. 공격 실습 때 호스트에서 접근하려면 주석 해제
+    # 공격 실습 때 내 PC에서 직접 접근하려면 주석 해제
     # ports:
     #   - "5020:5020"
 
+  # 선박 ↔ ROC 통신 (익명 접속 허용 = 의도된 취약점)
   broker:
     image: eclipse-mosquitto:2
     container_name: broker
@@ -39,6 +49,7 @@ services:
     # ports:
     #   - "1883:1883"
 
+  # 육상원격운항센터 지도 대시보드
   roc:
     build: ./roc
     container_name: roc
@@ -48,10 +59,10 @@ services:
       - BROKER_HOST=broker
       - BROKER_PORT=1883
     ports:
-      - "8080:8080"             # 대시보드: http://localhost:8080
+      - "8080:8080"                    # 대시보드: http://localhost:8080
 
   # 공격자 컨테이너는 3차 발표 때 사용. 평소엔 띄우지 않음.
-  # 실행: docker compose run --rm attacker python gps_spoof.py
+  # 실행: docker compose --profile attack run --rm attacker python gps_spoof.py
   attacker:
     build: ./attacker
     container_name: attacker

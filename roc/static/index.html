@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ROC 관제 화면</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root {
+    --bg: #0d1520;
+    --panel: #142030;
+    --line: #24364b;
+    --text: #e3ecf5;
+    --muted: #8aa0b6;
+    --ok: #3ccf8e;
+    --warn: #f2b84b;
+    --bad: #ff5d5d;
+    --accent: #4fb3ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: "Pretendard", "Malgun Gothic", system-ui, sans-serif; }
+  .app { display: grid; grid-template-columns: 1fr 340px; height: 100vh; }
+  #map { height: 100%; }
+  aside { background: var(--panel); border-left: 1px solid var(--line);
+    display: flex; flex-direction: column; overflow: hidden; }
+  header { padding: 16px 18px 12px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 17px; letter-spacing: .5px; }
+  header .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .controls { display: flex; gap: 10px; align-items: center; margin-top: 10px; font-size: 12px; }
+  .controls button { background: transparent; color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
+  .controls button:hover { border-color: var(--accent); }
+  #ships { overflow-y: auto; padding: 12px 14px; flex: 1; }
+  .ship { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+  .ship-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .ship-name { font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 700; }
+  .pill.ok { background: rgba(60,207,142,.15); color: var(--ok); }
+  .pill.warn { background: rgba(242,184,75,.15); color: var(--warn); }
+  .pill.bad { background: rgba(255,93,93,.18); color: var(--bad); }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+  .k { color: var(--muted); font-size: 11px; }
+  .v { font-size: 15px; font-variant-numeric: tabular-nums; }
+  .gauge { margin-top: 12px; }
+  .gauge .bar { position: relative; height: 14px; background: #0b1622; border: 1px solid var(--line);
+    border-radius: 7px; margin-top: 4px; }
+  .gauge .mid { position: absolute; left: 50%; top: -3px; bottom: -3px; width: 1px; background: var(--muted); }
+  .gauge .fill { position: absolute; top: 2px; bottom: 2px; background: var(--accent); border-radius: 4px; }
+  .gauge .labels { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-top: 3px; }
+  #log { border-top: 1px solid var(--line); padding: 10px 14px; height: 170px; overflow-y: auto;
+    font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+  #log .t { color: var(--muted); margin-right: 6px; }
+  #log .bad { color: var(--bad); }
+  #log .warn { color: var(--warn); }
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 2px; }
+  .wp-label { background: #fff; color: #0d1520; border-radius: 50%; width: 22px; height: 22px;
+    display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700;
+    border: 2px solid #0d1520; }
+  .wp-label.active { background: var(--warn); }
+  .ship-icon svg { filter: drop-shadow(0 1px 2px rgba(0,0,0,.6)); }
+  @media (max-width: 760px) {
+    .app { grid-template-columns: 1fr; grid-template-rows: 55vh 45vh; }
+    aside { border-left: none; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div id="map"></div>
+  <aside>
+    <header>
+      <h1>육상원격운항센터 (ROC)</h1>
+      <div class="sub">자율운항 선박 실시간 관제 · 경기만 해상</div>
+      <div class="controls">
+        <label><input type="checkbox" id="follow" checked> 배 따라가기</label>
+        <button id="clearTrail">항적 지우기</button>
+      </div>
+    </header>
+    <div id="ships"><div class="empty">선박 보고를 기다리는 중…</div></div>
+    <div id="log"></div>
+  </aside>
+</div>
+
+<script>
+const COLORS = ["#4fb3ff", "#ff8c42", "#b67cff", "#3ccf8e"];
+const map = L.map("map", { zoomControl: true }).setView([37.31, 126.365], 12);
+
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 18, attribution: "&copy; OpenStreetMap contributors"
+}).addTo(map);
+L.tileLayer("https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png", {
+  maxZoom: 18, attribution: "&copy; OpenSeaMap"
+}).addTo(map);
+
+const ships = {};   // ship_id -> { marker, trail, trailLine, route, wpMarkers, color, last }
+
+function shipSvg(color) {
+  return `<svg width="34" height="34" viewBox="0 0 34 34">
+    <path d="M17 2 L25 14 L25 30 L9 30 L9 14 Z" fill="${color}" stroke="#0d1520" stroke-width="2"/>
+    <line x1="17" y1="8" x2="17" y2="24" stroke="#0d1520" stroke-width="2"/></svg>`;
+}
+
+function makeShipIcon(color, heading) {
+  return L.divIcon({
+    className: "ship-icon",
+    html: `<div style="transform: rotate(${heading}deg); width:34px; height:34px;">${shipSvg(color)}</div>`,
+    iconSize: [34, 34], iconAnchor: [17, 17]
+  });
+}
+
+function log(msg, cls = "") {
+  const el = document.getElementById("log");
+  const t = new Date().toLocaleTimeString("ko-KR", { hour12: false });
+  const line = document.createElement("div");
+  line.innerHTML = `<span class="t">${t}</span><span class="${cls}">${msg}</span>`;
+  el.prepend(line);
+  while (el.children.length > 200) el.lastChild.remove();
+}
+
+function linkStatus(age) {
+  if (age < 2) return { cls: "ok", text: "통신 정상" };
+  if (age < 5) return { cls: "warn", text: "통신 지연" };
+  return { cls: "bad", text: "통신 두절" };
+}
+
+function ensureShip(s) {
+  if (ships[s.ship_id]) return ships[s.ship_id];
+  const color = COLORS[Object.keys(ships).length % COLORS.length];
+  const marker = L.marker([s.lat, s.lon], { icon: makeShipIcon(color, s.heading) }).addTo(map);
+  marker.bindTooltip(s.ship_id, { permanent: true, direction: "right", offset: [14, 0] });
+  const trailLine = L.polyline([], { color, weight: 3, opacity: .85 }).addTo(map);
+  const wps = (s.waypoints || []).map(p => [p[0], p[1]]);
+  const route = L.polyline(wps.concat(wps.length ? [wps[0]] : []),
+    { color: "#ffffff", weight: 2, dashArray: "6 6", opacity: .7 }).addTo(map);
+  const wpMarkers = wps.map((p, i) => L.marker(p, {
+    icon: L.divIcon({ className: "", html: `<div class="wp-label">${i}</div>`, iconSize: [22, 22], iconAnchor: [11, 11] })
+  }).addTo(map));
+  log(`${s.ship_id} 보고 수신 시작`);
+  return ships[s.ship_id] = { marker, trail: [], trailLine, route, wpMarkers, color, last: null, status: "ok" };
+}
+
+function render(list) {
+  const box = document.getElementById("ships");
+  if (!list.length) { box.innerHTML = `<div class="empty">선박 보고를 기다리는 중…</div>`; return; }
+  box.innerHTML = list.map(s => {
+    const st = linkStatus(s.age);
+    const color = ships[s.ship_id].color;
+    const r = Math.max(-35, Math.min(35, s.rudder));
+    const width = Math.abs(r) / 35 * 50;
+    const left = r >= 0 ? 50 : 50 - width;
+    return `<div class="ship">
+      <div class="ship-head">
+        <div class="ship-name"><span class="dot" style="background:${color}"></span>${s.ship_id}</div>
+        <span class="pill ${st.cls}">${st.text} · ${s.age.toFixed(1)}s</span>
+      </div>
+      <div class="grid">
+        <div><div class="k">위도</div><div class="v">${s.lat.toFixed(5)}</div></div>
+        <div><div class="k">경도</div><div class="v">${s.lon.toFixed(5)}</div></div>
+        <div><div class="k">선수방위</div><div class="v">${s.heading.toFixed(1)}°</div></div>
+        <div><div class="k">속력</div><div class="v">${s.speed.toFixed(1)} kn</div></div>
+        <div><div class="k">추진 rpm</div><div class="v">${s.rpm}</div></div>
+        <div><div class="k">다음 경유지</div><div class="v">#${s.wp_index} · ${s.dist_to_target_m} m</div></div>
+      </div>
+      <div class="gauge">
+        <div class="k">타각 ${r > 0 ? "+" : ""}${r}°</div>
+        <div class="bar"><div class="mid"></div>
+          <div class="fill" style="left:${left}%; width:${width}%"></div></div>
+        <div class="labels"><span>좌현 35°</span><span>0</span><span>우현 35°</span></div>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function tick() {
+  let data;
+  try {
+    const res = await fetch("/api/state", { cache: "no-store" });
+    data = await res.json();
+  } catch (e) { return; }
+
+  for (const s of data.ships) {
+    const ship = ensureShip(s);
+    const pos = [s.lat, s.lon];
+    ship.marker.setLatLng(pos);
+    ship.marker.setIcon(makeShipIcon(ship.color, s.heading));
+
+    const lastPt = ship.trail[ship.trail.length - 1];
+    if (!lastPt || lastPt[0] !== pos[0] || lastPt[1] !== pos[1]) {
+      ship.trail.push(pos);
+      if (ship.trail.length > 3000) ship.trail.shift();
+      ship.trailLine.setLatLngs(ship.trail);
+    }
+
+    ship.wpMarkers.forEach((m, i) => {
+      const el = m.getElement()?.querySelector(".wp-label");
+      if (el) el.classList.toggle("active", i === s.wp_index);
+    });
+
+    if (ship.last && ship.last.wp_index !== s.wp_index) {
+      log(`${s.ship_id} 경유지 도착 → 다음 #${s.wp_index}`);
+    }
+    const st = linkStatus(s.age).cls;
+    if (st !== ship.status) {
+      if (st === "bad") log(`${s.ship_id} 통신 두절 (${s.age.toFixed(1)}s 무응답)`, "bad");
+      else if (st === "warn") log(`${s.ship_id} 통신 지연`, "warn");
+      else log(`${s.ship_id} 통신 복구`);
+      ship.status = st;
+    }
+    ship.last = s;
+  }
+
+  if (document.getElementById("follow").checked && data.ships.length) {
+    const s = data.ships[0];
+    map.panTo([s.lat, s.lon], { animate: true, duration: 0.4 });
+  }
+  render(data.ships);
+}
+
+document.getElementById("clearTrail").onclick = () => {
+  Object.values(ships).forEach(s => { s.trail = []; s.trailLine.setLatLngs([]); });
+  log("항적 초기화");
+};
+
+setInterval(tick, 500);
+tick();
+</script>
+</body>
+</html>
