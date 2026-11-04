@@ -5,7 +5,8 @@
 - http://localhost:8080 에서 지도 기반 관제 화면(static/index.html)을 보여준다.
 - 화면은 /api/state 를 0.5초마다 불러 배 위치·항적·타각을 갱신한다.
 - 화면의 조종 패널은 /api/command 로 명령을 보내고, 서버가 MQTT(ship/<id>/command)로 발행한다.
-  → 운항자가 지도를 클릭해 목적지를 바꾸거나, 긴급정지·자율복귀를 시킬 수 있다.
+  → 운항자가 정박지의 배를 출항·귀항시키고, 지도를 클릭해 목적지를 바꾸거나, 긴급정지시킬 수 있다.
+- 배가 켜져서 MQTT로 보고를 시작하면 화면에 자동으로 나타난다. (선착장의 배가 ROC에 접속하는 것)
 """
 import os
 import json
@@ -93,11 +94,11 @@ def api_state():
 
 @app.route("/api/command", methods=["POST"])
 def api_command():
-    """화면 조종 패널 → MQTT 명령 발행. cmd: goto|stop|resume"""
+    """화면 조종 패널 → MQTT 명령 발행. cmd: depart|return|goto|stop"""
     data = request.get_json(force=True, silent=True) or {}
     ship_id = data.get("ship_id", "ship_a")
     cmd = data.get("cmd")
-    if cmd not in ("goto", "stop", "resume"):
+    if cmd not in ("depart", "return", "goto", "stop", "resume"):
         return jsonify({"ok": False, "error": "unknown cmd"}), 400
 
     payload = {"cmd": cmd, "source": "ROC"}

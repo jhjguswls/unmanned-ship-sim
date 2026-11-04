@@ -42,10 +42,10 @@ RPM_PER_KNOT = 100.0     # rpm 1200 → 12노트
 KN_TO_MS = 0.514444
 EARTH_R = 6371000.0
 
-# 초기 상태: 경기만(영흥도 서쪽 해상) 부근에서 동쪽을 보고 정지 상태로 시작
-lat = 37.3100
-lon = 126.3000
-heading = 90.0
+# 초기 상태: 정박지에 정지한 채로 시작 (선박마다 docker-compose.yml에서 지정)
+lat = float(os.environ.get("START_LAT", "37.3100"))
+lon = float(os.environ.get("START_LON", "126.3000"))
+heading = float(os.environ.get("START_HEADING", "90"))
 speed_kn = 0.0
 rudder = 0.0
 rpm = 0

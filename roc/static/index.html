@@ -48,7 +48,11 @@
   .pill.bad { background: rgba(255,93,93,.18); color: var(--bad); }
   .pill.mode { background: rgba(79,179,255,.15); color: var(--accent); }
   .pill.mode.stop { background: rgba(255,93,93,.18); color: var(--bad); }
-  .pill.mode.goto { background: rgba(242,184,75,.15); color: var(--warn); }
+  .pill.mode.goto, .pill.mode.return { background: rgba(242,184,75,.15); color: var(--warn); }
+  .pill.mode.docked { background: rgba(138,160,182,.18); color: #c6d4e2; }
+  .ship.offline { opacity: .55; }
+  .berth { background: #0d1520; color: #fff; border: 2px solid #fff; border-radius: 4px;
+    font-size: 11px; font-weight: 700; padding: 1px 5px; white-space: nowrap; }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
   .k { color: var(--muted); font-size: 11px; }
   .v { font-size: 15px; font-variant-numeric: tabular-nums; }
@@ -85,11 +89,12 @@
       <h2>원격 조종</h2>
       <div class="row">
         <select id="target"></select>
+        <button id="depart">출항·순찰</button>
+        <button id="return">귀항</button>
         <button id="aim" class="aim">목적지 지정</button>
-        <button id="resume">자율순찰 복귀</button>
         <button id="stop" class="danger">긴급정지</button>
       </div>
-      <div class="hint">「목적지 지정」을 켠 뒤 지도를 클릭하면 선택한 배가 그 지점으로 이동합니다. 명령은 ROC→배 MQTT 채널로 전송됩니다.</div>
+      <div class="hint">배는 정박지에서 접안 대기 상태로 접속합니다. 「출항·순찰」로 내보내고 「귀항」으로 정박지에 돌려보냅니다. 「목적지 지정」을 켠 뒤 지도를 클릭하면 그 지점으로 이동합니다. 명령은 ROC→배 MQTT 채널로 전송됩니다.</div>
     </div>
 
     <div id="ships"><div class="empty">선박 보고를 기다리는 중…</div></div>
@@ -99,11 +104,12 @@
 
 <script>
 const COLORS = ["#4fb3ff", "#ff8c42", "#b67cff", "#3ccf8e"];
-const MODE_TEXT = { auto: "자율순찰", goto: "목적지 이동", stop: "정지" };
+const MODE_TEXT = { docked: "접안 대기", auto: "자율순찰", goto: "목적지 이동", return: "귀항 중", stop: "정지" };
+const OFFLINE_SEC = 10;   // 이 시간 이상 보고가 없으면 연결 끊긴 배로 표시
 let selected = null;      // 선택된 ship_id
 let aiming = false;       // 목적지 지정 모드
 
-const map = L.map("map", { zoomControl: true }).setView([37.31, 126.365], 12);
+const map = L.map("map", { zoomControl: true }).setView([37.305, 126.385], 12);
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 18, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
 L.tileLayer("https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png", {
@@ -164,8 +170,14 @@ function ensureShip(s) {
   const wpMarkers = wps.map((p, i) => L.marker(p, {
     icon: L.divIcon({ className: "", html: `<div class="wp-label">${i}</div>`, iconSize: [22, 22], iconAnchor: [11, 11] })
   }).addTo(map));
+  if (s.home) {
+    L.marker(s.home, { icon: L.divIcon({ className: "",
+      html: `<div class="berth" style="border-color:${color}">${s.ship_id} ${s.home_name || "정박지"}</div>`,
+      iconSize: null, iconAnchor: [0, 26] }) }).addTo(map);
+    L.circleMarker(s.home, { radius: 5, color, weight: 2, fillColor: "#0d1520", fillOpacity: 1 }).addTo(map);
+  }
   if (!selected) selected = s.ship_id;
-  log(`${s.ship_id} 보고 수신 시작`);
+  log(`${s.ship_id} ROC 접속 (${MODE_TEXT[s.mode] || s.mode})`);
   return ships[s.ship_id] = { marker, trail: [], trailLine, route, wpMarkers,
     targetMarker: null, color, last: null, status: "ok" };
 }
@@ -190,7 +202,7 @@ function render(list) {
     const width = Math.abs(r) / 35 * 50;
     const left = r >= 0 ? 50 : 50 - width;
     const srcNote = (mode !== "auto" && s.cmd_source) ? ` · ${s.cmd_source}` : "";
-    return `<div class="ship ${s.ship_id === selected ? "sel" : ""}" data-id="${s.ship_id}">
+    return `<div class="ship ${s.ship_id === selected ? "sel" : ""} ${s.age > OFFLINE_SEC ? "offline" : ""}" data-id="${s.ship_id}">
       <div class="ship-head">
         <div class="ship-name"><span class="dot" style="background:${color}"></span>${s.ship_id}</div>
         <div class="badges">
@@ -232,6 +244,7 @@ async function tick() {
     const pos = [s.lat, s.lon];
     ship.marker.setLatLng(pos);
     ship.marker.setIcon(makeShipIcon(ship.color, s.heading));
+    ship.marker.setOpacity(s.age > OFFLINE_SEC ? 0.4 : 1);
 
     const lastPt = ship.trail[ship.trail.length - 1];
     if (!lastPt || lastPt[0] !== pos[0] || lastPt[1] !== pos[1]) {
@@ -242,6 +255,7 @@ async function tick() {
 
     // 운항자가 지정한 목적지 표시
     if (s.mode === "goto" && s.target && s.target[0] != null) {
+      // (귀항 중에는 정박지 표시가 이미 있으므로 따로 표시하지 않음)
       if (!ship.targetMarker) ship.targetMarker = L.marker(s.target, { icon: targetIcon() }).addTo(map);
       else ship.targetMarker.setLatLng(s.target);
     } else if (ship.targetMarker) {
@@ -274,9 +288,13 @@ document.getElementById("stop").onclick = async () => {
   if (!selected) return;
   if (await sendCommand({ ship_id: selected, cmd: "stop" })) log(`${selected} 긴급정지 명령 전송`, "cmd");
 };
-document.getElementById("resume").onclick = async () => {
+document.getElementById("depart").onclick = async () => {
   if (!selected) return;
-  if (await sendCommand({ ship_id: selected, cmd: "resume" })) log(`${selected} 자율순찰 복귀 명령 전송`, "cmd");
+  if (await sendCommand({ ship_id: selected, cmd: "depart" })) log(`${selected} 출항·순찰 명령 전송`, "cmd");
+};
+document.getElementById("return").onclick = async () => {
+  if (!selected) return;
+  if (await sendCommand({ ship_id: selected, cmd: "return" })) log(`${selected} 귀항 명령 전송`, "cmd");
 };
 const aimBtn = document.getElementById("aim");
 aimBtn.onclick = () => {

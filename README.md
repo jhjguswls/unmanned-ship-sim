@@ -4,30 +4,30 @@
 보안 취약점을 분석하고 대책을 검증하기 위한 시뮬레이터입니다.
 물리 장비 없이 전부 컨테이너(코드)로 동작합니다.
 
-## 동작 흐름 (피드백 루프)
+## 동작 흐름 (선박 1척 기준)
 
 ```
- ┌──────────── sensor (선박 물리 모델 + GPS/선수방위 센서) ────────────┐
- │  타각·rpm 읽기 → 속력·방향·위치 계산 → NMEA 송출                  │
- └───▲──────────────────────────────────────────────┬─────────────────┘
-     │ Modbus TCP (읽기)                             │ NMEA 0183 / UDP
- ┌───┴────────┐   Modbus TCP (쓰기)   ┌──────────────▼──────┐   MQTT   ┌──────────┐
- │  steering  │◀──────────────────────│     controller      │────────▶│ broker → │ roc (지도 대시보드)
- │ 타각·rpm   │                        │ 경유지 추종 P제어    │          └──────────┘
- └────────────┘                        └─────────────────────┘
-                     NMEA 사본 → 내 PC의 OpenCPN (해도 프로그램)
+ ┌──── ship_x_sensor (선박 물리모델 + GPS/선수방위 센서) ────┐
+ │  타각·rpm 읽기 → 속력·방향·위치 계산 → NMEA 송출          │
+ └───▲──────────────────────────────────────┬─────────────────┘
+     │ Modbus TCP (읽기)                     │ NMEA 0183 / UDP
+ ┌───┴──────────────┐ Modbus TCP (쓰기) ┌────▼──────────────┐  MQTT 상태 보고  ┌────────┐
+ │ ship_x_steering  │◀──────────────────│ ship_x (제어기)   │────────────────▶│ broker │──▶ roc (지도 대시보드)
+ │ 레지스터 0=타각  │                    │ 정박·순찰·귀항    │◀────────────────│        │◀── 운항자 명령
+ │ 레지스터 1=rpm   │                    │ P제어 ±35°        │  MQTT 원격 명령  └────────┘
+ └──────────────────┘                    └───────────────────┘
 ```
 
 ## 구성요소
 
-| 컨테이너 | 역할 | 프로토콜 |
+| 서비스 | 역할 | 프로토콜 |
 |---|---|---|
-| `sensor` | 선박 물리 모델 + GPS·선수방위 센서 (NMEA GGA/RMC/HDT 생성) | Modbus 읽기, NMEA 0183 / UDP |
-| `controller` | 자율운항 제어기 (경유지 추종, ±35° 타각 P제어) | NMEA 수신, Modbus·MQTT 송신 |
-| `steering` | 조타·추진 (Modbus TCP 서버, 레지스터 0=타각 1=rpm) | Modbus TCP |
 | `broker` | MQTT 브로커 (선박 ↔ ROC 통신) | MQTT |
-| `roc` | 육상원격운항센터 지도 대시보드 | MQTT, HTTP |
-| `attacker` | 공격자 (스푸핑·명령주입 시연, 3차 발표) | 상황별 |
+| `roc` | 육상원격운항센터 지도 대시보드 + 원격 조종 | MQTT, HTTP |
+| `ship_a` / `ship_b` | 자율운항 제어기 (배 이름 = 서비스 이름) | NMEA 수신, Modbus·MQTT |
+| `ship_x_sensor` | 선박 물리모델 + 센서 (NMEA GGA/RMC/HDT) | Modbus 읽기, NMEA/UDP |
+| `ship_x_steering` | 조타·추진 Modbus 서버 | Modbus TCP |
+| `attacker` | 공격자 (3차 발표) | 상황별 |
 
 ## 빠른 시작
 
@@ -37,46 +37,74 @@
 docker compose up --build
 ```
 
-- 브라우저에서 **http://localhost:8080** → 실제 해도 위에서 배가 경유지 4곳을 돌며 항해
-- 종료는 `Ctrl + C`, 정리는 `docker compose down`
+- 브라우저에서 **http://localhost:8080**
+- ship_a가 서측 정박지에서 **접안 대기** 상태로 접속합니다
+- 종료는 `Ctrl + C`, 정리는 `docker compose --profile ship_b down --remove-orphans`
 - 코드를 고친 뒤에는 꼭 `--build`를 붙여서 다시 실행
+
+## ROC 원격 조종
+
+| 버튼 | 명령 | 동작 |
+|---|---|---|
+| 출항·순찰 | `depart` | 정박지를 떠나 순찰 경로를 돎 |
+| 귀항 | `return` | 정박지로 돌아와 접안 대기 (가까워지면 감속) |
+| 목적지 지정 | `goto` | 버튼을 켜고 지도를 클릭한 지점으로 이동 후 정지 |
+| 긴급정지 | `stop` | 추진 정지, 타 중앙 |
+
+## 선박 B 켜고 끄기 (선착장의 배가 ROC에 접속/이탈)
+
+`docker compose up`을 실행 중인 창은 그대로 두고, **새 명령 프롬프트 창**을 같은 폴더에서 열어 실행합니다.
+
+```bash
+# 켜기: 영흥도 북측 정박지의 ship_b가 전원을 켜고 ROC에 접속
+docker compose up -d --build ship_b
+
+# 끄기: ship_b 전원 차단 → ROC 화면에 '통신 두절' 표시
+docker compose stop ship_b ship_b_sensor ship_b_steering
+```
+
+ship_b의 로그만 보고 싶으면 `docker compose logs -f ship_b`
 
 ## OpenCPN으로 보기 (선택)
 
 OpenCPN은 실제 선박·요트에서 쓰는 무료 해도(전자해도) 프로그램입니다.
-`sensor`가 NMEA 사본을 내 PC의 UDP 10110 포트로 보내고 있어서, 설정만 하면 배가 바로 뜹니다.
+**ship_a의 선내 항법 화면** 역할로, ship_a의 센서가 NMEA 사본을 내 PC의 UDP 10110 포트로 보냅니다.
 
 1. https://opencpn.org 에서 Windows용 설치
-2. 실행 → 상단 **옵션(톱니바퀴) → 연결(Connections)** → **새 연결 추가**
-3. **네트워크(Network)** 선택 → 프로토콜 **UDP**, 주소 `0.0.0.0`, 포트 `10110`, "입력 수신" 체크 → 확인
+2. 옵션(톱니바퀴) → **Connect** → **Add new connection**
+3. **Network** / **UDP** / 주소 `0.0.0.0` / 포트 `10110` / "Receive Input on this Port" 체크 → OK
 4. Windows 방화벽 창이 뜨면 **허용**
-5. 지도에서 경기만(인천 남서쪽)으로 이동하면 배 아이콘이 움직임
 
-> 해도가 안 보이면 OpenCPN 옵션 → 차트 → 차트 다운로더에서 한국 해역 차트를 받거나, 기본 세계지도로도 위치는 보입니다.
+## 선박별 설정 (docker-compose.yml)
 
-## 주요 설정값
-
-| 위치 | 이름 | 의미 |
+| 환경변수 | 위치 | 의미 |
 |---|---|---|
-| `docker-compose.yml` | `SIM_SPEED` | 시뮬레이션 배속 (기본 10배) |
-| `controller/controller.py` | `WAYPOINTS` | 순찰 경유지 좌표 |
-| `controller/controller.py` | `KP`, `CRUISE_RPM` | 조타 민감도, 순항 rpm |
+| `HOME_LAT`, `HOME_LON`, `HOME_NAME` | 제어기 | 정박지 위치·이름 |
+| `WAYPOINTS` | 제어기 | 순찰 경로 `[[위도,경도], ...]` |
+| `START_LAT`, `START_LON`, `START_HEADING` | 센서 | 시작 위치 (보통 정박지와 같게) |
+| `SIM_SPEED` | 센서 | 시뮬레이션 배속 (기본 10배) |
+
+> 정박지·경유지 좌표는 지도에서 바다로 보이는 곳을 골라 넣은 근사값입니다. 섬에 걸쳐 보이면 값을 조정하세요.
+> 시뮬레이터는 육지를 인식하지 않습니다(아래 취약점 참고).
 
 ## 의도된 취약점 (3차 발표 공격 대상)
 
 - NMEA: 평문 UDP, 인증 없음 → **GPS 스푸핑** (위조 위치 주입)
 - Modbus: 인증 없음 → **조타 탈취** (레지스터 0에 직접 쓰기)
-- MQTT: `allow_anonymous true` → **도청·보고 위조**
+- MQTT 명령: `allow_anonymous true` → **원격 명령 주입** (ROC 행세로 배 탈취)
+- MQTT 보고: 인증 없음 → **유령선** (가짜 배가 ROC 화면에 접속)
+- 명령 검증 없음 → **좌초 유도** (목적지를 육지로 지정해도 그대로 따름)
+- 망 분리 없음 → 모든 장비가 같은 네트워크(`shipnet`)
 
 ## 폴더 구조
 
 ```
 unmanned-ship-sim/
-├── docker-compose.yml       # 전체 컨테이너 정의
-├── sensor/                  # 선박 물리 모델 + 센서
+├── docker-compose.yml       # 전체 서비스 정의 (선박 A·B, ROC)
+├── sensor/                  # 선박 물리모델 + 센서
 ├── controller/              # 자율운항 제어기
 ├── steering/                # 조타 Modbus 서버
-├── roc/                     # ROC 서버 + static/index.html(지도 화면)
+├── roc/                     # ROC 서버 + static/index.html(지도·조종 화면)
 ├── attacker/                # 공격 스크립트 (3차 발표용)
 └── docs/                    # 회의록·갈등로그·발표자료
 ```

@@ -1,45 +1,13 @@
+# 무인선박 CPS 보안 시뮬레이터
+# 선박 1척 = 컨테이너 3개 (센서·물리모델 / 제어기 / 조타 Modbus 서버)
+#   ship_a : 기본으로 켜지는 배
+#   ship_b : 평소엔 꺼져 있다가 명령어로 켜는 배 (선착장의 배가 ROC에 접속하는 느낌)
+#            켜기:  docker compose up -d --build ship_b
+#            끄기:  docker compose stop ship_b ship_b_sensor ship_b_steering
+
 services:
-  # 선박 물리 모델 + 항해 센서 (GPS/선수방위 NMEA 송출)
-  sensor:
-    build: ./sensor
-    container_name: sensor
-    networks: [shipnet]
-    depends_on: [steering]
-    environment:
-      - CONTROLLER_HOST=controller
-      - CONTROLLER_PORT=10110          # NMEA UDP
-      - STEERING_HOST=steering
-      - STEERING_PORT=5020             # 타각·rpm 읽기
-      - OPENCPN_HOST=host.docker.internal   # 내 PC의 OpenCPN으로도 NMEA 송출 (안 쓰면 비워두기)
-      - OPENCPN_PORT=10110
-      - SIM_SPEED=10                   # 시뮬레이션 배속
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
-  # 자율운항 제어기 (경유지 추종 → 타각 명령)
-  controller:
-    build: ./controller
-    container_name: controller
-    networks: [shipnet]
-    depends_on: [steering, broker]
-    environment:
-      - NMEA_PORT=10110
-      - STEERING_HOST=steering
-      - STEERING_PORT=5020             # Modbus TCP
-      - BROKER_HOST=broker
-      - BROKER_PORT=1883
-      - SHIP_ID=ship_a
-
-  # 조타·추진 (Modbus TCP 서버, 인증 없음 = 의도된 취약점)
-  steering:
-    build: ./steering
-    container_name: steering
-    networks: [shipnet]
-    # 공격 실습 때 내 PC에서 직접 접근하려면 주석 해제
-    # ports:
-    #   - "5020:5020"
-
-  # 선박 ↔ ROC 통신 (익명 접속 허용 = 의도된 취약점)
+  # ======================= 육상 (ROC) =======================
+  # 선박 ↔ ROC 통신 중계 (익명 접속 허용 = 의도된 취약점)
   broker:
     image: eclipse-mosquitto:2
     container_name: broker
@@ -61,8 +29,88 @@ services:
     ports:
       - "8080:8080"                    # 대시보드: http://localhost:8080
 
-  # 공격자 컨테이너는 3차 발표 때 사용. 평소엔 띄우지 않음.
-  # 실행: docker compose --profile attack run --rm attacker python gps_spoof.py
+  # ======================= 선박 A =======================
+  # 제어기 (서비스 이름 = 배 이름)
+  ship_a:
+    build: ./controller
+    container_name: ship_a
+    networks: [shipnet]
+    depends_on: [ship_a_sensor, ship_a_steering, broker]
+    environment:
+      - SHIP_ID=ship_a
+      - STEERING_HOST=ship_a_steering
+      - BROKER_HOST=broker
+      - HOME_NAME=서측 정박지
+      - HOME_LAT=37.3100
+      - HOME_LON=126.3000
+      - WAYPOINTS=[[37.33,126.33],[37.33,126.40],[37.29,126.40],[37.29,126.33]]
+
+  # 선박 물리모델 + GPS/선수방위 센서
+  ship_a_sensor:
+    build: ./sensor
+    container_name: ship_a_sensor
+    networks: [shipnet]
+    depends_on: [ship_a_steering]
+    environment:
+      - CONTROLLER_HOST=ship_a
+      - STEERING_HOST=ship_a_steering
+      - START_LAT=37.3100
+      - START_LON=126.3000
+      - START_HEADING=90
+      - SIM_SPEED=10
+      - OPENCPN_HOST=host.docker.internal   # 선박 A의 항법 화면 = 내 PC의 OpenCPN
+      - OPENCPN_PORT=10110
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # 조타·추진 (Modbus TCP, 인증 없음 = 의도된 취약점)
+  ship_a_steering:
+    build: ./steering
+    container_name: ship_a_steering
+    networks: [shipnet]
+    # 공격 실습 때 내 PC에서 직접 접근하려면 주석 해제
+    # ports:
+    #   - "5020:5020"
+
+  # ======================= 선박 B (켜고 끄는 배) =======================
+  ship_b:
+    build: ./controller
+    container_name: ship_b
+    profiles: [ship_b]
+    networks: [shipnet]
+    depends_on: [ship_b_sensor, ship_b_steering, broker]
+    environment:
+      - SHIP_ID=ship_b
+      - STEERING_HOST=ship_b_steering
+      - BROKER_HOST=broker
+      - HOME_NAME=영흥도 북측 정박지
+      - HOME_LAT=37.2850
+      - HOME_LON=126.4250
+      - WAYPOINTS=[[37.30,126.43],[37.325,126.43],[37.325,126.47],[37.30,126.47]]
+
+  ship_b_sensor:
+    build: ./sensor
+    container_name: ship_b_sensor
+    profiles: [ship_b]
+    networks: [shipnet]
+    depends_on: [ship_b_steering]
+    environment:
+      - CONTROLLER_HOST=ship_b
+      - STEERING_HOST=ship_b_steering
+      - START_LAT=37.2850
+      - START_LON=126.4250
+      - START_HEADING=0
+      - SIM_SPEED=10
+      # OpenCPN은 선박 A 전용 항법 화면이므로 B는 보내지 않음
+
+  ship_b_steering:
+    build: ./steering
+    container_name: ship_b_steering
+    profiles: [ship_b]
+    networks: [shipnet]
+
+  # ======================= 공격자 (3차 발표) =======================
+  # 평소엔 띄우지 않음. 실행: docker compose run --rm attacker python <스크립트>
   attacker:
     build: ./attacker
     container_name: attacker
