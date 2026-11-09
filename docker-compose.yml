@@ -29,6 +29,25 @@ services:
     ports:
       - "8080:8080"                    # 대시보드: http://localhost:8080
 
+  # 선박 레이더(ARPA) 항법 화면 — 자선 중심으로 주변 선박·섬·암초·부표 표시
+  #   http://localhost:8081            (기본: ship_a 레이더)
+  #   http://localhost:8081/?own=ship_b (ship_b 레이더)
+  # radar/obstacles.json 을 고치면 재빌드 없이 바로 반영된다.
+  radar:
+    build: ./radar
+    container_name: radar
+    networks: [shipnet]
+    depends_on: [broker]
+    environment:
+      - BROKER_HOST=broker
+      - BROKER_PORT=1883
+      - DEFAULT_OWN_SHIP=ship_a
+      - SIM_SPEED=10                   # 센서와 같은 배속 (미식별 선박 이동 속도)
+    volumes:
+      - ./radar/obstacles.json:/app/obstacles.json:ro
+    ports:
+      - "8081:8081"                    # 레이더: http://localhost:8081
+
   # ======================= 선박 A =======================
   # 제어기 (서비스 이름 = 배 이름)
   ship_a:

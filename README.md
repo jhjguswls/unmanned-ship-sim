@@ -24,6 +24,7 @@
 |---|---|---|
 | `broker` | MQTT 브로커 (선박 ↔ ROC 통신) | MQTT |
 | `roc` | 육상원격운항센터 지도 대시보드 + 원격 조종 | MQTT, HTTP |
+| `radar` | 선박 레이더(ARPA) 항법 화면 — 주변 선박·섬·암초 표시 | MQTT, HTTP |
 | `ship_a` / `ship_b` | 자율운항 제어기 (배 이름 = 서비스 이름) | NMEA 수신, Modbus·MQTT |
 | `ship_x_sensor` | 선박 물리모델 + 센서 (NMEA GGA/RMC/HDT) | Modbus 읽기, NMEA/UDP |
 | `ship_x_steering` | 조타·추진 Modbus 서버 | Modbus TCP |
@@ -37,10 +38,33 @@
 docker compose up --build
 ```
 
-- 브라우저에서 **http://localhost:8080**
+- 브라우저에서 **http://localhost:8080** (ROC 지도)
+- 레이더 화면은 **http://localhost:8081** (ship_b 레이더는 `http://localhost:8081/?own=ship_b`)
 - ship_a가 서측 정박지에서 **접안 대기** 상태로 접속합니다
 - 종료는 `Ctrl + C`, 정리는 `docker compose --profile ship_b down --remove-orphans`
 - 코드를 고친 뒤에는 꼭 `--build`를 붙여서 다시 실행
+
+## 레이더 항법 화면 (http://localhost:8081)
+
+실제 선박 레이더처럼 **자선을 중심**으로 회전하는 빔, 거리 링, 방위 눈금을 보여주고 주변 물표를 표시합니다.
+
+| 표시 | 의미 |
+|---|---|
+| 녹색 반사파 | 섬(육지)·부표·암초·선박. 빔이 지나갈 때 칠해지고 서서히 사라짐 |
+| 하늘색 ○ + 선 | 우리 선박(MQTT 보고), 선 = 6분 뒤 위치(진 벡터) |
+| 노란색 ○ | 미식별 선박 (AIS 없는 어선 등, `obstacles.json`의 `vessels`) |
+| 빨간 깜빡이는 △ | 충돌 위험 (CPA < 0.5NM, TCPA 0~12분) |
+| 회색 ⊗ LOST | 보고가 5초 넘게 끊긴 선박 |
+| 노란 점선 | EBL/VRM 측정선 (빈 곳 클릭, 우클릭으로 지우기) |
+
+- 오른쪽 패널: 자선 선택, HEAD UP / NORTH UP 전환, 거리 범위(0.75~24NM, 키보드 `+` `-`), 물표 목록(BRG·RNG·CPA·TCPA)
+- 섬 해안이나 암초가 0.3NM 안에 들어오면 **좌초 위험** 경보가 뜹니다
+- 장애물은 `radar/obstacles.json`에서 고칩니다. 저장하면 재빌드 없이 바로 반영됩니다
+  - `land`: 섬 다각형 `[[위도,경도], ...]` (지도를 보고 잡은 **근사 형상**)
+  - `points`: 부표(`buoy`)·등대(`light`)·암초(`rock`)
+  - `vessels`: 미식별 선박. `track` 경로를 `speed`(노트)로 순환
+- 제어기는 이 장애물을 모르므로 **회피하지 않습니다**. 레이더는 운항자가 위험을 '보는' 화면입니다
+- 레이더 물표는 MQTT 보고를 그대로 믿고 그립니다 → **유령선 공격을 하면 레이더에도 유령선이 뜹니다**
 
 ## ROC 원격 조종
 
@@ -105,6 +129,7 @@ unmanned-ship-sim/
 ├── controller/              # 자율운항 제어기
 ├── steering/                # 조타 Modbus 서버
 ├── roc/                     # ROC 서버 + static/index.html(지도·조종 화면)
+├── radar/                   # 레이더 서버 + obstacles.json(장애물) + static/index.html(레이더 화면)
 ├── attacker/                # 공격 스크립트 (3차 발표용)
 └── docs/                    # 회의록·갈등로그·발표자료
 ```
