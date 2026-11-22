@@ -80,8 +80,11 @@ services:
       - START_LON=126.3000
       - START_HEADING=90
       - SIM_SPEED=10
+      - COLLISION=1                          # 육지/암초 충돌 시 실제 좌초(멈춤). 끄려면 0
       - OPENCPN_HOST=host.docker.internal   # 선박 A의 항법 화면 = 내 PC의 OpenCPN
       - OPENCPN_PORT=10110
+    volumes:
+      - ./radar/obstacles.json:/app/obstacles.json:ro   # 좌초 판정용(레이더와 같은 파일)
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -124,7 +127,10 @@ services:
       - START_LON=126.4250
       - START_HEADING=0
       - SIM_SPEED=10
+      - COLLISION=1                          # 육지/암초 충돌 시 실제 좌초(멈춤). 끄려면 0
       # OpenCPN은 선박 A 전용 항법 화면이므로 B는 보내지 않음
+    volumes:
+      - ./radar/obstacles.json:/app/obstacles.json:ro   # 좌초 판정용(레이더와 같은 파일)
 
   ship_b_steering:
     build: ./steering

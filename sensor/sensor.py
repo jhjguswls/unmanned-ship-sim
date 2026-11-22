@@ -16,6 +16,7 @@
 - Modbus도 인증 없음 → 타각 레지스터를 직접 쓰면 배가 실제로 꺾인다
 """
 import os
+import json
 import math
 import time
 import socket
@@ -34,6 +35,13 @@ STEERING_PORT = int(os.environ.get("STEERING_PORT", "5020"))
 SIM_SPEED = float(os.environ.get("SIM_SPEED", "10"))        # 시뮬레이션 배속 (10 = 10배 빠르게)
 TICK = 0.5                                                  # 실제 시간 기준 갱신 주기(초)
 
+# ---------------- 좌초(충돌) 물리 — 옵션 ----------------
+# COLLISION=1 이면 배가 육지(섬) 안이나 암초 반경에 들어갈 때 실제로 멈춘다(좌초).
+# 기본은 꺼짐: 다른 팀원의 기존 실험 거동을 바꾸지 않기 위해서다.
+# 물리적 좌초는 '실제로 일어난 일'이므로 통신(레이더 방송)과 무관하게 로컬 파일로 판정한다.
+COLLISION = os.environ.get("COLLISION", "0").lower() in ("1", "true", "on", "yes")
+OBSTACLES_FILE = os.environ.get("OBSTACLES_FILE", "obstacles.json")
+
 # 선박 특성 (소형 선박 기준의 단순화한 값)
 MAX_RUDDER = 35.0        # 타의 물리적 한계 (도)
 MAX_TURN_RATE = 3.0      # 최대 타각·정상속력에서의 선회율 (도/초)
@@ -49,6 +57,60 @@ heading = float(os.environ.get("START_HEADING", "90"))
 speed_kn = 0.0
 rudder = 0.0
 rpm = 0
+aground = False          # 좌초 상태(한번 좌초하면 멈춰서 유지)
+
+
+# ---------------- 좌초 판정용 장애물 (로컬 파일, 핫리로드) ----------------
+_obs = {"mtime": None, "land": [], "rocks": []}
+
+
+def load_obstacles():
+    try:
+        mtime = os.path.getmtime(OBSTACLES_FILE)
+    except OSError:
+        return
+    if mtime != _obs["mtime"]:
+        try:
+            with open(OBSTACLES_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+            _obs["land"] = [g.get("poly", []) for g in d.get("land", [])]
+            _obs["rocks"] = [(p["lat"], p["lon"], p.get("radius_m", 100))
+                             for p in d.get("points", []) if p.get("type") == "rock"]
+            _obs["mtime"] = mtime
+        except Exception as e:
+            print(f"[sensor] obstacles.json 읽기 실패: {e}", flush=True)
+
+
+def _in_poly(la, lo, poly):
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        yi, xi = poly[i][0], poly[i][1]
+        yj, xj = poly[j][0], poly[j][1]
+        if ((yi > la) != (yj > la)) and (lo < (xj - xi) * (la - yi) / (yj - yi) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def collided(la, lo):
+    """현재 위치가 육지 안이거나 암초 반경 안이면 좌초."""
+    for poly in _obs["land"]:
+        if _in_poly(la, lo, poly):
+            return True
+    for rlat, rlon, rad in _obs["rocks"]:
+        if _haversine_m(la, lo, rlat, rlon) <= rad:
+            return True
+    return False
+
+
+def _haversine_m(a, b, c, d):
+    p1, p2 = math.radians(a), math.radians(c)
+    dp = p2 - p1
+    dl = math.radians(d - b)
+    x = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * EARTH_R * math.asin(math.sqrt(x))
 
 
 # ---------------- 도우미 ----------------
@@ -137,13 +199,27 @@ while True:
     if act is not None:
         rudder, rpm = act                       # 읽기 실패 시 직전 값을 유지
 
+    load_obstacles()
+
     # 실제 TICK초 동안 시뮬레이션 시간은 TICK*SIM_SPEED초 흐른다 (1초 단위로 적분)
-    sim_seconds = TICK * SIM_SPEED
-    whole = int(sim_seconds)
-    for _ in range(whole):
-        step(1.0)
-    if sim_seconds - whole > 0:
-        step(sim_seconds - whole)
+    # 좌초(COLLISION) 시 충돌 지점에서 멈춘다. 한번 좌초하면 더 이상 움직이지 않는다.
+    if aground:
+        speed_kn = 0.0
+    else:
+        sim_seconds = TICK * SIM_SPEED
+        substeps = [1.0] * int(sim_seconds)
+        if sim_seconds - int(sim_seconds) > 0:
+            substeps.append(sim_seconds - int(sim_seconds))
+        for ds in substeps:
+            prev_lat, prev_lon = lat, lon
+            step(ds)
+            if COLLISION and collided(lat, lon):
+                lat, lon = prev_lat, prev_lon      # 충돌 직전 지점에서 정지
+                speed_kn = 0.0
+                aground = True
+                print(f"[sensor] ★★ 좌초 발생! pos {lat:.5f},{lon:.5f} — 배가 장애물에 충돌해 정지",
+                      flush=True)
+                break
 
     for sentence in build_sentences():
         for host, port in targets:
@@ -155,5 +231,6 @@ while True:
     tick += 1
     if tick % 2 == 0:                           # 로그는 1초에 한 번만
         print(f"[sensor] pos {lat:.5f},{lon:.5f}  hdg {heading:5.1f}  "
-              f"{speed_kn:4.1f}kn  rudder {rudder:+4.0f}  rpm {rpm}", flush=True)
+              f"{speed_kn:4.1f}kn  rudder {rudder:+4.0f}  rpm {rpm}"
+              f"{'  ★좌초' if aground else ''}", flush=True)
     time.sleep(TICK)

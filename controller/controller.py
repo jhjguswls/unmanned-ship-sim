@@ -75,8 +75,9 @@ TICK = 0.5
 # 회피하지 못한다 → 통신 중계 계층 공격과 연결되는 지점.
 REEF_AVOIDANCE = os.environ.get("REEF_AVOIDANCE", "0").lower() in ("1", "true", "on", "yes")
 HAZARD_TOPIC = os.environ.get("HAZARD_TOPIC", "nav/hazards")
-DETECT_RANGE_M = float(os.environ.get("DETECT_RANGE_M", "800"))   # 이 거리 안의 암초만 본다
+DETECT_RANGE_M = float(os.environ.get("DETECT_RANGE_M", "900"))   # 이 거리 안의 장애물만 본다
 SAFE_CLEAR_M = float(os.environ.get("SAFE_CLEAR_M", "250"))       # 암초에서 유지할 최소 이격
+LAND_CLEAR_M = float(os.environ.get("LAND_CLEAR_M", "350"))       # 육지(해안)에서 유지할 최소 이격
 HAZARD_TIMEOUT = float(os.environ.get("HAZARD_TIMEOUT", "6"))     # 이 시간 넘게 방송 없으면 미인지
 
 state = {"lat": None, "lon": None, "heading": None, "speed": 0.0}
@@ -85,9 +86,9 @@ state = {"lat": None, "lon": None, "heading": None, "speed": 0.0}
 cmd_lock = threading.Lock()
 command = {"mode": os.environ.get("START_MODE", "docked"), "goto": None, "source": "init"}
 
-# 레이더가 방송한 암초 (nav/hazards 구독)
+# 레이더가 방송한 장애물 (nav/hazards 구독): 암초 + 육지
 hazard_lock = threading.Lock()
-hazard = {"reefs": [], "ts": 0.0}
+hazard = {"reefs": [], "land": [], "ts": 0.0}
 
 
 # ---------------- 계산 도우미 ----------------
@@ -124,45 +125,96 @@ def approach_rpm(dist):
     return int(max(MIN_APPROACH_RPM, CRUISE_RPM * dist / SLOWDOWN_M))
 
 
-def reef_avoid(tgt):
-    """레이더 방송으로 받은 암초를 회피하기 위한 타각 보정.
+def _nearest_on_poly(slat, slon, poly):
+    """자선에서 육지 폴리곤 경계까지 최근접점. (거리m, 위도, 경도) 반환.
+    자선을 원점으로 한 평면 근사(동=x, 북=y, m단위)로 각 변까지의 최근접점을 구한다."""
+    mlat = 111320.0
+    mlon = 111320.0 * math.cos(math.radians(slat))
+    best = None
+    n = len(poly)
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        ax, ay = (a[1] - slon) * mlon, (a[0] - slat) * mlat
+        bx, by = (b[1] - slon) * mlon, (b[0] - slat) * mlat
+        dx, dy = bx - ax, by - ay
+        L2 = dx * dx + dy * dy
+        t = 0.0 if L2 == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / L2))
+        nx, ny = ax + t * dx, ay + t * dy
+        d = math.hypot(nx, ny)
+        if best is None or d < best[0]:
+            best = (d, slat + ny / mlat, slon + nx / mlon)
+    return best
+
+
+def _point_in_poly(lat, lon, poly):
+    """자선이 육지 폴리곤 안에 있는가(ray casting)."""
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        yi, xi = poly[i][0], poly[i][1]
+        yj, xj = poly[j][0], poly[j][1]
+        if ((yi > lat) != (yj > lat)) and \
+           (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def obstacle_avoid(tgt):
+    """레이더 방송으로 받은 장애물(암초+육지)을 회피하기 위한 타각 보정.
     반환: (override_rudder 또는 None, avoiding, watch)
       watch = 'off'(기능 꺼짐) | 'ok'(방송 수신중) | 'lost'(방송 끊김=미인지)
     경로 앞쪽(along>0)에 있고 그대로 가면 이격이 부족한(cross<clear) 가장 가까운
-    암초를 골라, 안전 이격 원에 접하도록 선수를 틀어 호를 그리며 비껴간다.
+    장애물을 골라, 안전 이격 원에 접하도록 선수를 틀어 호를 그리며 비껴간다.
+    육지는 폴리곤 경계의 최근접점을 위험점으로 삼는다 → 해안을 따라 비껴간다.
     """
     if not REEF_AVOIDANCE:
         return None, False, "off"
     with hazard_lock:
         reefs = list(hazard["reefs"])
+        land = list(hazard["land"])
         hts = hazard["ts"]
-    fresh = (time.time() - hts) < HAZARD_TIMEOUT and len(reefs) > 0
+    fresh = (time.time() - hts) < HAZARD_TIMEOUT and (len(reefs) > 0 or len(land) > 0)
     if not fresh:
-        return None, False, "lost"          # 통신 교란 등으로 암초를 못 받는 상태
+        return None, False, "lost"          # 통신 교란 등으로 장애물을 못 받는 상태
 
-    best = None                             # (거리, 암초방위, 이격반경)
+    # 위험점 후보: (거리, 위험점위도, 위험점경도, 이격반경)
+    hazards_pts = []
     for rf in reefs:
         d = haversine_m(state["lat"], state["lon"], rf["lat"], rf["lon"])
-        if d >= DETECT_RANGE_M:
-            continue
-        rb = bearing(state["lat"], state["lon"], rf["lat"], rf["lon"])
+        if d < DETECT_RANGE_M:
+            hazards_pts.append((d, rf["lat"], rf["lon"], SAFE_CLEAR_M + float(rf.get("radius_m", 0))))
+    for g in land:
+        near = _nearest_on_poly(state["lat"], state["lon"], g["poly"])
+        if near and near[0] < DETECT_RANGE_M:
+            hazards_pts.append((near[0], near[1], near[2], LAND_CLEAR_M))
+
+    best = None                             # (거리, 위험점방위, 이격반경)
+    for d, hlat, hlon, clear in hazards_pts:
+        rb = bearing(state["lat"], state["lon"], hlat, hlon)
         ang = angle_diff(rb, state["heading"])
         along = d * math.cos(math.radians(ang))        # 선수방향 성분(앞쪽이면 +)
         cross = abs(d * math.sin(math.radians(ang)))   # 그대로 갈 때 최근접 이격
-        clear = SAFE_CLEAR_M + float(rf.get("radius_m", 0))
-        if along > 0 and cross < clear and (best is None or d < best[0]):
-            best = (d, rb, clear)
+        # 앞쪽에 있고 이격 부족하거나, 이미 이격 안으로 들어온 경우(코앞) 위험
+        if (along > 0 and cross < clear) or d < clear:
+            if best is None or d < best[0]:
+                best = (d, rb, clear)
 
     if best is None:
-        return None, False, "ok"            # 방송은 받지만 앞에 위험 암초 없음
+        return None, False, "ok"            # 방송은 받지만 앞에 위험 장애물 없음
 
     d, rb, clear = best
-    offset = 90.0 if d <= clear else math.degrees(math.asin(clear / d))
-    base_brg = bearing(state["lat"], state["lon"], *tgt)
-    c1 = (rb + offset) % 360                # 암초를 좌현으로 두고 통과(우현 전타)
-    c2 = (rb - offset) % 360                # 암초를 우현으로 두고 통과(좌현 전타)
-    # 원래 가려던 방위에서 덜 벗어나는 쪽을 택함(정면이면 우현으로 기본 회피)
-    desired = c1 if abs(angle_diff(c1, base_brg)) <= abs(angle_diff(c2, base_brg)) else c2
+    if d < clear:
+        # 이미 이격 안으로 들어옴 — 장애물 반대 방향으로 강하게 밀어낸다(좌초 방지)
+        desired = (rb + 180) % 360
+    else:
+        offset = math.degrees(math.asin(max(-1.0, min(1.0, clear / d))))
+        c1 = (rb + offset) % 360            # 장애물을 좌현으로 두고 통과(우현 전타)
+        c2 = (rb - offset) % 360            # 장애물을 우현으로 두고 통과(좌현 전타)
+        # 현재 선수에서 덜 꺾이는 접선을 택함 → 장애물이 있는 쪽 반대로 돌아 해안을 따라 비껴간다.
+        # (목적지가 장애물 너머/안이라도 안쪽으로 파고들지 않음)
+        desired = c1 if abs(angle_diff(c1, state["heading"])) <= abs(angle_diff(c2, state["heading"])) else c2
     rudder = int(round(max(-MAX_RUDDER, min(MAX_RUDDER, KP * angle_diff(desired, state["heading"])))))
     return rudder, True, "ok"
 
@@ -197,11 +249,13 @@ threading.Thread(target=nmea_listener, daemon=True).start()
 
 # ---------------- 원격 명령 수신 ----------------
 def on_hazards(data):
-    """레이더의 암초 방송(nav/hazards) 수신."""
-    reefs = data.get("reefs") or []
-    clean = [r for r in reefs if r.get("lat") is not None and r.get("lon") is not None]
+    """레이더의 장애물 방송(nav/hazards) 수신: 암초 + 육지."""
+    reefs = [r for r in (data.get("reefs") or [])
+             if r.get("lat") is not None and r.get("lon") is not None]
+    land = [g for g in (data.get("land") or []) if g.get("poly")]
     with hazard_lock:
-        hazard["reefs"] = clean
+        hazard["reefs"] = reefs
+        hazard["land"] = land
         hazard["ts"] = time.time()
 
 
@@ -314,9 +368,10 @@ while True:
     avoiding = False
     reef_watch = "off"
     if tgt is not None and rpm > 0:
-        override, avoiding, reef_watch = reef_avoid(tgt)
+        override, avoiding, reef_watch = obstacle_avoid(tgt)
         if override is not None:
             rudder = override
+            rpm = max(rpm, CRUISE_RPM)      # 회피 기동 중엔 조종성 유지 위해 순항 속도 유지
 
     # 조타 서버(Modbus)에 [타각, rpm] 쓰기
     try:

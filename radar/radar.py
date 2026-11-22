@@ -93,7 +93,10 @@ def hazard_publisher():
         reefs = [{"name": p.get("name"), "lat": p.get("lat"), "lon": p.get("lon"),
                   "radius_m": p.get("radius_m", 100)}
                  for p in obs.get("points", []) if p.get("type") == "rock"]
-        payload = json.dumps({"reefs": reefs, "ts": time.time(), "source": "radar"})
+        land = [{"name": g.get("name"), "poly": g.get("poly", [])}
+                for g in obs.get("land", [])]
+        payload = json.dumps({"reefs": reefs, "land": land,
+                              "ts": time.time(), "source": "radar"})
         try:
             pub.publish(HAZARD_TOPIC, payload, retain=True)   # 늦게 접속한 배도 즉시 받도록 retain
         except Exception as e:
