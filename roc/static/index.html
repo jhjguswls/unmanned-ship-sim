@@ -305,7 +305,7 @@ async function tick() {
 
   for (const s of data.ships) {
     const ship = ensureShip(s);
-    s.grounded = isGrounded(s.lat, s.lon);      // 해도와 대조해 좌초 여부 판정
+    s.grounded = !!s.aground || isGrounded(s.lat, s.lon);   // 제어기 좌초 플래그 또는 해도 대조
     const pos = [s.lat, s.lon];
     ship.marker.setLatLng(pos);
     ship.marker.setIcon(makeShipIcon(ship.color, s.heading));

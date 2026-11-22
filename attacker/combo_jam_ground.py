@@ -62,7 +62,7 @@ def is_grounded(lat, lon, polys):
     return any(in_poly(lat, lon, p) for p in polys)
 
 
-def run_once(ship="ship_b", lat=LAND_LAT, lon=LAND_LON, watch=50, jam_on=True):
+def run_once(ship="ship_b", lat=LAND_LAT, lon=LAND_LON, watch=70, jam_on=True):
     polys = get_land_polys()
     before = cc.snapshot(ship)
     if not before:
@@ -101,7 +101,7 @@ def run_once(ship="ship_b", lat=LAND_LAT, lon=LAND_LON, watch=50, jam_on=True):
                       f"pos=({st.get('lat')},{st.get('lon')}) 회피={st.get('avoiding')} "
                       f"암초감시={st.get('reef_watch')}", flush=True)
                 last_mode = st.get("mode")
-            if is_grounded(st["lat"], st["lon"], polys):
+            if st.get("aground") or is_grounded(st["lat"], st["lon"], polys):
                 grounded = True
                 t_ground = round(time.time() - t0, 1)
                 print(f"    ★★ 좌초 확인! pos=({st['lat']}, {st['lon']}) · t+{t_ground}s", flush=True)
@@ -133,7 +133,7 @@ if __name__ == "__main__":
     ap.add_argument("--ship", default="ship_b")
     ap.add_argument("--lat", type=float, default=LAND_LAT)
     ap.add_argument("--lon", type=float, default=LAND_LON)
-    ap.add_argument("--watch", type=int, default=50, help="관찰 시간(초)")
+    ap.add_argument("--watch", type=int, default=70, help="관찰 시간(초)")
     ap.add_argument("--no-jam", action="store_true", help="통신 교란 없이(대조군) 좌초 유도만")
     a = ap.parse_args()
     run_once(a.ship, a.lat, a.lon, a.watch, jam_on=not a.no_jam)

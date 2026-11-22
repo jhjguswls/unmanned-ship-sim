@@ -314,6 +314,10 @@ print(f"[{SHIP_ID}] start  정박지 {HOME_NAME} {HOME}  모드 {command['mode']
 # ---------------- 제어 루프 ----------------
 wp_index = 0
 tick = 0
+# 좌초 감지 상태(표시용) — 추진 중인데 속도가 안 나면 멈춘 것으로 본다
+stuck_ticks = 0
+aground = False
+
 while True:
     time.sleep(TICK)
     if state["lat"] is None or state["heading"] is None:
@@ -373,6 +377,18 @@ while True:
             rudder = override
             rpm = max(rpm, CRUISE_RPM)      # 회피 기동 중엔 조종성 유지 위해 순항 속도 유지
 
+    # 좌초 감지: 추진(rpm>300)에도 속도가 거의 0이면 멈춘 것 = 좌초(센서가 충돌로 세운 상태)
+    if rpm > 300 and state["speed"] < 1.0:
+        stuck_ticks += 1
+    else:
+        stuck_ticks = 0
+        if state["speed"] > 2.0:
+            aground = False                 # 다시 움직이면 해제(재부양/재시작 등)
+    if stuck_ticks >= 6:                     # 약 3초간 추진에도 정지 → 좌초
+        aground = True
+    if aground:
+        avoiding = False                     # 좌초 상태에선 '암초 회피' 표시를 끈다
+
     # 조타 서버(Modbus)에 [타각, rpm] 쓰기
     try:
         if not modbus.connected:
@@ -400,6 +416,7 @@ while True:
         "home_name": HOME_NAME,
         "avoiding": avoiding,        # 지금 암초를 피해 기동 중인가
         "reef_watch": reef_watch,    # off=기능꺼짐 ok=방송수신 lost=미인지(통신두절)
+        "aground": aground,          # 좌초(추진에도 정지) 상태인가
         "ts": time.time(),
     }
     mqttc.publish(f"ship/{SHIP_ID}/status", json.dumps(report))
