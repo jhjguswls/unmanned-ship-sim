@@ -50,6 +50,8 @@
   .pill.mode.stop { background: rgba(255,93,93,.18); color: var(--bad); }
   .pill.mode.goto, .pill.mode.return { background: rgba(242,184,75,.15); color: var(--warn); }
   .pill.mode.docked { background: rgba(138,160,182,.18); color: #c6d4e2; }
+  .pill.avoid { background: rgba(242,184,75,.2); color: var(--warn); }
+  .pill.blind { background: rgba(255,93,93,.2); color: var(--bad); }
   .ship.offline { opacity: .55; }
   .berth { background: #0d1520; color: #fff; border: 2px solid #fff; border-radius: 4px;
     font-size: 11px; font-weight: 700; padding: 1px 5px; white-space: nowrap; }
@@ -70,6 +72,12 @@
     display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; border: 2px solid #0d1520; }
   .wp-label.active { background: var(--warn); }
   .ship-icon svg { filter: drop-shadow(0 1px 2px rgba(0,0,0,.6)); }
+  .hazard { width: 20px; height: 20px; transform: rotate(45deg); background: rgba(255,93,93,.28);
+    border: 2px solid #ff5d5d; box-shadow: 0 0 10px rgba(255,93,93,.55); }
+  .leaflet-tooltip.hazard-tip { background: rgba(28,14,16,.92); color: #ffb3b3;
+    border: 1px solid rgba(255,93,93,.6); border-radius: 4px; font-size: 11px; font-weight: 700;
+    padding: 1px 6px; box-shadow: none; }
+  .leaflet-tooltip.hazard-tip::before { display: none; }
   @media (max-width: 760px) {
     .app { grid-template-columns: 1fr; grid-template-rows: 50vh 50vh; }
     aside { border-left: none; border-top: 1px solid var(--line); }
@@ -116,6 +124,36 @@ L.tileLayer("https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png", {
   maxZoom: 18, attribution: "&copy; OpenSeaMap" }).addTo(map);
 
 const ships = {};   // ship_id -> { marker, trail, trailLine, route, wpMarkers, targetMarker, color, last, status }
+
+// ---- 해상 위험물(암초) ----
+// 레이더와 같은 obstacles.json을 /api/obstacles로 읽어 지도에 표시한다.
+// 파일을 저장하면(핫리로드) 재빌드 없이 암초가 바뀐다.
+const hazards = {};   // name -> marker
+function hazardIcon() {
+  return L.divIcon({ className: "", html: `<div class="hazard"></div>`,
+    iconSize: [20, 20], iconAnchor: [10, 10] });
+}
+async function loadHazards() {
+  let data;
+  try {
+    const res = await fetch("/api/obstacles", { cache: "no-store" });
+    data = await res.json();
+  } catch (e) { return; }
+  const rocks = (data.points || []).filter(p => p.type === "rock");
+  const seen = new Set();
+  for (const r of rocks) {
+    seen.add(r.name);
+    if (hazards[r.name]) { hazards[r.name].setLatLng([r.lat, r.lon]); continue; }
+    const m = L.marker([r.lat, r.lon], { icon: hazardIcon() }).addTo(map);
+    m.bindTooltip(`⚠ ${r.name}`, { permanent: true, direction: "top",
+      offset: [0, -12], className: "hazard-tip" });
+    hazards[r.name] = m;
+    log(`해상 위험물 표시: ${r.name}`, "warn");
+  }
+  for (const name of Object.keys(hazards)) {        // 파일에서 사라진 암초는 지도에서 제거
+    if (!seen.has(name)) { map.removeLayer(hazards[name]); delete hazards[name]; }
+  }
+}
 
 function shipSvg(color) {
   return `<svg width="34" height="34" viewBox="0 0 34 34">
@@ -206,6 +244,8 @@ function render(list) {
       <div class="ship-head">
         <div class="ship-name"><span class="dot" style="background:${color}"></span>${s.ship_id}</div>
         <div class="badges">
+          ${s.avoiding ? `<span class="pill avoid">⚑ 암초 회피</span>` : ""}
+          ${s.reef_watch === "lost" ? `<span class="pill blind">⚠ 암초 미인지</span>` : ""}
           <span class="pill mode ${mode}">${MODE_TEXT[mode] || mode}${srcNote}</span>
           <span class="pill ${st.cls}">${st.text}</span>
         </div>
@@ -271,6 +311,12 @@ async function tick() {
       const src = s.cmd_source && s.cmd_source !== "init" ? ` (${s.cmd_source})` : "";
       log(`${s.ship_id} 운항모드 → ${MODE_TEXT[s.mode] || s.mode}${src}`, "cmd");
     }
+    if (ship.last && ship.last.avoiding !== s.avoiding) {
+      log(`${s.ship_id} ${s.avoiding ? "암초 회피 기동 시작" : "암초 회피 종료"}`, s.avoiding ? "warn" : "");
+    }
+    if (ship.last && ship.last.reef_watch !== s.reef_watch && s.reef_watch === "lost") {
+      log(`${s.ship_id} 암초 미인지 — 암초 방송 두절`, "bad");
+    }
     const st = linkStatus(s.age).cls;
     if (st !== ship.status) {
       if (st === "bad") log(`${s.ship_id} 통신 두절 (${s.age.toFixed(1)}s 무응답)`, "bad");
@@ -317,6 +363,8 @@ map.on("click", async (e) => {
 
 setInterval(tick, 500);
 tick();
+loadHazards();
+setInterval(loadHazards, 5000);   // 암초 파일 핫리로드 반영
 </script>
 </body>
 </html>

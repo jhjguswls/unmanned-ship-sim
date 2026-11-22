@@ -26,6 +26,8 @@ services:
     environment:
       - BROKER_HOST=broker
       - BROKER_PORT=1883
+    volumes:
+      - ./radar/obstacles.json:/app/obstacles.json:ro   # 레이더와 같은 암초·장애물 파일 공유
     ports:
       - "8080:8080"                    # 대시보드: http://localhost:8080
 
@@ -63,6 +65,7 @@ services:
       - HOME_LAT=37.3100
       - HOME_LON=126.3000
       - WAYPOINTS=[[37.33,126.33],[37.33,126.40],[37.29,126.40],[37.29,126.33]]
+      - REEF_AVOIDANCE=1            # 레이더 암초 방송을 받아 자동 회피 (끄려면 0)
 
   # 선박 물리모델 + GPS/선수방위 센서
   ship_a_sensor:
@@ -106,6 +109,7 @@ services:
       - HOME_LAT=37.2850
       - HOME_LON=126.4250
       - WAYPOINTS=[[37.30,126.43],[37.325,126.43],[37.325,126.47],[37.30,126.47]]
+      - REEF_AVOIDANCE=1            # 레이더 암초 방송을 받아 자동 회피 (끄려면 0)
 
   ship_b_sensor:
     build: ./sensor

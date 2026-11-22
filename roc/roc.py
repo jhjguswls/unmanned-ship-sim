@@ -18,6 +18,27 @@ from flask import Flask, jsonify, request, send_from_directory
 
 BROKER_HOST = os.environ.get("BROKER_HOST", "broker")
 BROKER_PORT = int(os.environ.get("BROKER_PORT", "1883"))
+OBSTACLES_PATH = os.environ.get("OBSTACLES_PATH", "/app/obstacles.json")
+
+# 암초 등 해상 장애물 파일(레이더와 공유). 저장하면 재빌드 없이 지도에 반영(핫리로드).
+_obs_cache = {"mtime": 0, "data": {"points": [], "land": []}}
+
+
+def load_obstacles():
+    try:
+        m = os.path.getmtime(OBSTACLES_PATH)
+    except OSError:
+        return _obs_cache["data"]          # 파일이 없으면 빈 값 유지
+    if m != _obs_cache["mtime"]:
+        try:
+            with open(OBSTACLES_PATH, encoding="utf-8") as f:
+                raw = json.load(f)
+            _obs_cache["data"] = {"points": raw.get("points", []),
+                                  "land": raw.get("land", [])}
+            _obs_cache["mtime"] = m
+        except Exception as e:
+            print(f"[roc] obstacles 읽기 실패: {e}", flush=True)
+    return _obs_cache["data"]
 
 latest = {}          # ship_id -> 마지막 상태
 received_at = {}     # ship_id -> ROC가 마지막으로 받은 시각
@@ -90,6 +111,12 @@ def api_state():
             item["age"] = round(now - received_at.get(ship_id, 0), 1)  # 마지막 수신 후 경과(초)
             ships.append(item)
     return jsonify({"ships": ships, "server_time": now})
+
+
+@app.route("/api/obstacles")
+def api_obstacles():
+    """암초 등 해상 장애물(지도에 표시). 레이더와 같은 obstacles.json에서 읽는다."""
+    return jsonify(load_obstacles())
 
 
 @app.route("/api/command", methods=["POST"])

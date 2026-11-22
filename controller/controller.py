@@ -68,11 +68,26 @@ MAX_RUDDER = 35
 CRUISE_RPM = 1200
 TICK = 0.5
 
+# ---------------- 암초 회피 설정 ----------------
+# 레이더가 MQTT(nav/hazards)로 방송하는 암초를 받아 자동 회피한다.
+# REEF_AVOIDANCE=0 이면 회피를 끈다(수민 형 실험 등 기존 거동 유지용 스위치).
+# 통신이 끊겨(통신 교란) HAZARD_TIMEOUT 동안 방송을 못 받으면 '암초 미인지'가 되어
+# 회피하지 못한다 → 통신 중계 계층 공격과 연결되는 지점.
+REEF_AVOIDANCE = os.environ.get("REEF_AVOIDANCE", "0").lower() in ("1", "true", "on", "yes")
+HAZARD_TOPIC = os.environ.get("HAZARD_TOPIC", "nav/hazards")
+DETECT_RANGE_M = float(os.environ.get("DETECT_RANGE_M", "800"))   # 이 거리 안의 암초만 본다
+SAFE_CLEAR_M = float(os.environ.get("SAFE_CLEAR_M", "250"))       # 암초에서 유지할 최소 이격
+HAZARD_TIMEOUT = float(os.environ.get("HAZARD_TIMEOUT", "6"))     # 이 시간 넘게 방송 없으면 미인지
+
 state = {"lat": None, "lon": None, "heading": None, "speed": 0.0}
 
 # 운항 명령 상태 (ROC/공격자가 MQTT로 바꾼다)
 cmd_lock = threading.Lock()
 command = {"mode": os.environ.get("START_MODE", "docked"), "goto": None, "source": "init"}
+
+# 레이더가 방송한 암초 (nav/hazards 구독)
+hazard_lock = threading.Lock()
+hazard = {"reefs": [], "ts": 0.0}
 
 
 # ---------------- 계산 도우미 ----------------
@@ -109,6 +124,49 @@ def approach_rpm(dist):
     return int(max(MIN_APPROACH_RPM, CRUISE_RPM * dist / SLOWDOWN_M))
 
 
+def reef_avoid(tgt):
+    """레이더 방송으로 받은 암초를 회피하기 위한 타각 보정.
+    반환: (override_rudder 또는 None, avoiding, watch)
+      watch = 'off'(기능 꺼짐) | 'ok'(방송 수신중) | 'lost'(방송 끊김=미인지)
+    경로 앞쪽(along>0)에 있고 그대로 가면 이격이 부족한(cross<clear) 가장 가까운
+    암초를 골라, 안전 이격 원에 접하도록 선수를 틀어 호를 그리며 비껴간다.
+    """
+    if not REEF_AVOIDANCE:
+        return None, False, "off"
+    with hazard_lock:
+        reefs = list(hazard["reefs"])
+        hts = hazard["ts"]
+    fresh = (time.time() - hts) < HAZARD_TIMEOUT and len(reefs) > 0
+    if not fresh:
+        return None, False, "lost"          # 통신 교란 등으로 암초를 못 받는 상태
+
+    best = None                             # (거리, 암초방위, 이격반경)
+    for rf in reefs:
+        d = haversine_m(state["lat"], state["lon"], rf["lat"], rf["lon"])
+        if d >= DETECT_RANGE_M:
+            continue
+        rb = bearing(state["lat"], state["lon"], rf["lat"], rf["lon"])
+        ang = angle_diff(rb, state["heading"])
+        along = d * math.cos(math.radians(ang))        # 선수방향 성분(앞쪽이면 +)
+        cross = abs(d * math.sin(math.radians(ang)))   # 그대로 갈 때 최근접 이격
+        clear = SAFE_CLEAR_M + float(rf.get("radius_m", 0))
+        if along > 0 and cross < clear and (best is None or d < best[0]):
+            best = (d, rb, clear)
+
+    if best is None:
+        return None, False, "ok"            # 방송은 받지만 앞에 위험 암초 없음
+
+    d, rb, clear = best
+    offset = 90.0 if d <= clear else math.degrees(math.asin(clear / d))
+    base_brg = bearing(state["lat"], state["lon"], *tgt)
+    c1 = (rb + offset) % 360                # 암초를 좌현으로 두고 통과(우현 전타)
+    c2 = (rb - offset) % 360                # 암초를 우현으로 두고 통과(좌현 전타)
+    # 원래 가려던 방위에서 덜 벗어나는 쪽을 택함(정면이면 우현으로 기본 회피)
+    desired = c1 if abs(angle_diff(c1, base_brg)) <= abs(angle_diff(c2, base_brg)) else c2
+    rudder = int(round(max(-MAX_RUDDER, min(MAX_RUDDER, KP * angle_diff(desired, state["heading"])))))
+    return rudder, True, "ok"
+
+
 # ---------------- 센서 수신 ----------------
 def nmea_listener():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -138,10 +196,23 @@ threading.Thread(target=nmea_listener, daemon=True).start()
 
 
 # ---------------- 원격 명령 수신 ----------------
+def on_hazards(data):
+    """레이더의 암초 방송(nav/hazards) 수신."""
+    reefs = data.get("reefs") or []
+    clean = [r for r in reefs if r.get("lat") is not None and r.get("lon") is not None]
+    with hazard_lock:
+        hazard["reefs"] = clean
+        hazard["ts"] = time.time()
+
+
 def on_command(client, userdata, msg):
+    # 암초 방송과 원격 명령을 한 콜백에서 토픽으로 구분
     try:
         data = json.loads(msg.payload.decode())
     except Exception:
+        return
+    if msg.topic == HAZARD_TOPIC:
+        on_hazards(data)
         return
     c = data.get("cmd")
     src = data.get("source", "unknown")
@@ -165,7 +236,9 @@ def on_command(client, userdata, msg):
 def on_connect(client, userdata, flags, reason_code, properties):
     topic = f"ship/{SHIP_ID}/command"
     client.subscribe(topic)
-    print(f"[{SHIP_ID}] ROC 접속 완료, 명령 구독: {topic}", flush=True)
+    client.subscribe(HAZARD_TOPIC)              # 레이더 암초 방송 구독
+    print(f"[{SHIP_ID}] ROC 접속 완료, 명령 구독: {topic} · 암초 방송 구독: {HAZARD_TOPIC}"
+          f" (회피 {'ON' if REEF_AVOIDANCE else 'OFF'})", flush=True)
 
 
 # ---------------- 연결 ----------------
@@ -237,6 +310,14 @@ while True:
     else:
         rudder = 0
 
+    # 암초 회피: 이동 중일 때만, 목표 지향 타각을 덮어씀
+    avoiding = False
+    reef_watch = "off"
+    if tgt is not None and rpm > 0:
+        override, avoiding, reef_watch = reef_avoid(tgt)
+        if override is not None:
+            rudder = override
+
     # 조타 서버(Modbus)에 [타각, rpm] 쓰기
     try:
         if not modbus.connected:
@@ -262,6 +343,8 @@ while True:
         "waypoints": WAYPOINTS,
         "home": list(HOME),
         "home_name": HOME_NAME,
+        "avoiding": avoiding,        # 지금 암초를 피해 기동 중인가
+        "reef_watch": reef_watch,    # off=기능꺼짐 ok=방송수신 lost=미인지(통신두절)
         "ts": time.time(),
     }
     mqttc.publish(f"ship/{SHIP_ID}/status", json.dumps(report))

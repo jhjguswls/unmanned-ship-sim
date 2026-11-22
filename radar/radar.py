@@ -70,6 +70,37 @@ def mqtt_thread():
             time.sleep(2)
 
 
+# ---------------- 암초 방송 (레이더 → 배) ----------------
+# 레이더가 탐지한 암초(type=rock)를 MQTT로 각 배에 알려준다.
+# 제어기는 이 방송을 받아 암초를 회피한다. 통신 교란으로 방송이 끊기면
+# 배는 암초를 인지하지 못한다 (통신 중계 계층 공격과 연결되는 지점).
+HAZARD_TOPIC = os.environ.get("HAZARD_TOPIC", "nav/hazards")
+HAZARD_PERIOD = float(os.environ.get("HAZARD_PERIOD", "2"))   # 방송 주기(초)
+
+
+def hazard_publisher():
+    pub = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    while True:
+        try:
+            pub.connect(BROKER_HOST, BROKER_PORT, 60)
+            pub.loop_start()
+            print(f"[radar] 암초 방송 시작 → {HAZARD_TOPIC} ({HAZARD_PERIOD:g}s 주기)", flush=True)
+            break
+        except Exception:
+            time.sleep(1)
+    while True:
+        obs = load_obstacles()
+        reefs = [{"name": p.get("name"), "lat": p.get("lat"), "lon": p.get("lon"),
+                  "radius_m": p.get("radius_m", 100)}
+                 for p in obs.get("points", []) if p.get("type") == "rock"]
+        payload = json.dumps({"reefs": reefs, "ts": time.time(), "source": "radar"})
+        try:
+            pub.publish(HAZARD_TOPIC, payload, retain=True)   # 늦게 접속한 배도 즉시 받도록 retain
+        except Exception as e:
+            print(f"[radar] 암초 방송 실패: {e}", flush=True)
+        time.sleep(HAZARD_PERIOD)
+
+
 # ---------------- 장애물 파일 (수정하면 자동 반영) ----------------
 _obs_cache = {"mtime": None, "data": {"land": [], "points": [], "vessels": []}}
 
@@ -174,6 +205,7 @@ def api_radar():
 
 if __name__ == "__main__":
     threading.Thread(target=mqtt_thread, daemon=True).start()
+    threading.Thread(target=hazard_publisher, daemon=True).start()
     load_obstacles()
     print(f"[radar] 레이더 화면 http://localhost:{PORT}", flush=True)
     app.run(host="0.0.0.0", port=PORT)
