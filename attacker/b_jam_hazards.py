@@ -29,7 +29,7 @@ import paho.mqtt.client as mqtt
 import c_common as cc
 
 HAZARD_TOPIC = os.environ.get("HAZARD_TOPIC", "nav/hazards")
-FLOOD_INTERVAL = float(os.environ.get("FLOOD_INTERVAL", "0.1"))   # 레이더(2s)보다 빠르게
+FLOOD_INTERVAL = float(os.environ.get("FLOOD_INTERVAL", "0.03"))  # 레이더(2s)보다 훨씬 빠르게(거의 완전 블라인드)
 
 
 def jam(seconds, stop=None):

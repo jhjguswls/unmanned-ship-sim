@@ -41,6 +41,8 @@ TICK = 0.5                                                  # 실제 시간 기�
 # 물리적 좌초는 '실제로 일어난 일'이므로 통신(레이더 방송)과 무관하게 로컬 파일로 판정한다.
 COLLISION = os.environ.get("COLLISION", "0").lower() in ("1", "true", "on", "yes")
 OBSTACLES_FILE = os.environ.get("OBSTACLES_FILE", "obstacles.json")
+GROUND_MARGIN_M = float(os.environ.get("GROUND_MARGIN_M", "40"))   # 해안선 이 거리 안이면 좌초로 봄
+                                                                  # (거친 폴리곤 틈으로 스쳐도 멈추게)
 
 # 선박 특성 (소형 선박 기준의 단순화한 값)
 MAX_RUDDER = 35.0        # 타의 물리적 한계 (도)
@@ -94,10 +96,29 @@ def _in_poly(la, lo, poly):
     return inside
 
 
+def _nearest_edge_m(la, lo, poly):
+    """자선에서 육지 경계선(변)까지 최근접 거리(m). 평면 근사."""
+    mlat = 111320.0
+    mlon = 111320.0 * math.cos(math.radians(la))
+    best = 9e18
+    n = len(poly)
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        ax, ay = (a[1] - lo) * mlon, (a[0] - la) * mlat
+        bx, by = (b[1] - lo) * mlon, (b[0] - la) * mlat
+        dx, dy = bx - ax, by - ay
+        L2 = dx * dx + dy * dy
+        t = 0.0 if L2 == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / L2))
+        d = math.hypot(ax + t * dx, ay + t * dy)
+        if d < best:
+            best = d
+    return best
+
+
 def collided(la, lo):
-    """현재 위치가 육지 안이거나 암초 반경 안이면 좌초."""
+    """현재 위치가 육지 안이거나 해안선 margin 안, 또는 암초 반경 안이면 좌초."""
     for poly in _obs["land"]:
-        if _in_poly(la, lo, poly):
+        if _in_poly(la, lo, poly) or _nearest_edge_m(la, lo, poly) <= GROUND_MARGIN_M:
             return True
     for rlat, rlon, rad in _obs["rocks"]:
         if _haversine_m(la, lo, rlat, rlon) <= rad:
