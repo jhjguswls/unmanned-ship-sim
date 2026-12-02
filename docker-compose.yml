@@ -50,6 +50,22 @@ services:
     ports:
       - "8081:8081"                    # 레이더: http://localhost:8081
 
+  # 육상 GCS (Ground Control Station) — 레이더·신호 기반 선박 감시 + GPS 무결성 교차검증
+  #   http://localhost:8082
+  #   보고 위치(MQTT ship/+/status) 와 실제 위치(센서 NMEA, 아래 OPENCPN 피드)를 비교해 GPS 스푸핑 탐지
+  gcs:
+    build: ./gcs
+    container_name: gcs
+    networks: [shipnet]
+    depends_on: [broker]
+    environment:
+      - BROKER_HOST=broker
+      - BROKER_PORT=1883
+      - GPS_THRESHOLD_M=150              # 보고-실제 차이가 이 값(m) 넘으면 '불일치(스푸핑 의심)'
+      - SHIP_PORTS=ship_a:12001,ship_b:12002   # 어느 UDP 포트가 어느 배의 실제 위치(NMEA)인지
+    ports:
+      - "8082:8082"                      # 육상 GCS: http://localhost:8082
+
   # ======================= 선박 A =======================
   # 제어기 (서비스 이름 = 배 이름)
   ship_a:
@@ -81,8 +97,10 @@ services:
       - START_HEADING=90
       - SIM_SPEED=10
       - COLLISION=1                          # 육지/암초 충돌 시 실제 좌초(멈춤). 끄려면 0
-      - OPENCPN_HOST=host.docker.internal   # 선박 A의 항법 화면 = 내 PC의 OpenCPN
-      - OPENCPN_PORT=10110
+      # 센서의 실제 위치(NMEA)를 육상 GCS(8082)로 보내 'GPS 무결성 교차검증'에 사용
+      # (내 PC의 OpenCPN으로 보내려면 host.docker.internal / 10110 으로 되돌린다)
+      - OPENCPN_HOST=gcs
+      - OPENCPN_PORT=12001
     volumes:
       - ./radar/obstacles.json:/app/obstacles.json:ro   # 좌초 판정용(레이더와 같은 파일)
     extra_hosts:
@@ -128,7 +146,9 @@ services:
       - START_HEADING=0
       - SIM_SPEED=10
       - COLLISION=1                          # 육지/암초 충돌 시 실제 좌초(멈춤). 끄려면 0
-      # OpenCPN은 선박 A 전용 항법 화면이므로 B는 보내지 않음
+      # 선박 B의 실제 위치(NMEA)도 육상 GCS(8082)로 보낸다
+      - OPENCPN_HOST=gcs
+      - OPENCPN_PORT=12002
     volumes:
       - ./radar/obstacles.json:/app/obstacles.json:ro   # 좌초 판정용(레이더와 같은 파일)
 
