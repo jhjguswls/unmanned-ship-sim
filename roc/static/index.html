@@ -52,6 +52,8 @@
   .pill.mode.docked { background: rgba(138,160,182,.18); color: #c6d4e2; }
   .pill.avoid { background: rgba(242,184,75,.2); color: var(--warn); }
   .pill.blind { background: rgba(255,93,93,.2); color: var(--bad); }
+  .pill.geo   { background: rgba(31,122,68,.2); color: #3ccf8e; }
+  .pill.deny  { background: rgba(242,184,75,.26); color: var(--warn); }
   .ship.offline { opacity: .55; }
   .berth { background: #0d1520; color: #fff; border: 2px solid #fff; border-radius: 4px;
     font-size: 11px; font-weight: 700; padding: 1px 5px; white-space: nowrap; }
@@ -268,8 +270,10 @@ function render(list) {
         <div class="ship-name"><span class="dot" style="background:${color}"></span>${s.ship_id}</div>
         <div class="badges">
           ${s.grounded ? `<span class="pill blind">⚠ 좌초</span>` : ""}
+          ${s.geo_block ? `<span class="pill deny">⛔ 명령 거부 · ${s.geo_block}</span>` : ""}
           ${s.avoiding ? `<span class="pill avoid">⚑ 암초 회피</span>` : ""}
           ${s.reef_watch === "lost" ? `<span class="pill blind">⚠ 암초 미인지</span>` : ""}
+          ${s.geofence ? `<span class="pill geo">🛡 지오펜스</span>` : ""}
           <span class="pill mode ${mode}">${MODE_TEXT[mode] || mode}${srcNote}</span>
           <span class="pill ${st.cls}">${st.text}</span>
         </div>
@@ -344,6 +348,9 @@ async function tick() {
     }
     if (ship.last && !ship.last.grounded && s.grounded) {
       log(`${s.ship_id} ★ 좌초 발생 — 육지/암초에 충돌`, "bad");
+    }
+    if (ship.last && !ship.last.geo_block && s.geo_block) {
+      log(`${s.ship_id} ⛔ 지오펜스 — 위험 목적지 명령 거부 (${s.geo_block})`, "warn");
     }
     const st = linkStatus(s.age).cls;
     if (st !== ship.status) {

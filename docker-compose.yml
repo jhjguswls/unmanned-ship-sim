@@ -82,6 +82,9 @@ services:
       - HOME_LON=126.3000
       - WAYPOINTS=[[37.33,126.33],[37.33,126.40],[37.29,126.40],[37.29,126.33]]
       - REEF_AVOIDANCE=1            # 레이더 암초 방송을 받아 자동 회피 (끄려면 0)
+      - GEOFENCE=0                  # 지오펜스 대책(육지·구역 밖 목적지 거부). 전후 비교: 0→1
+    volumes:
+      - ./radar/obstacles.json:/app/obstacles.json:ro   # 지오펜스용 로컬 해도
 
   # 선박 물리모델 + GPS/선수방위 센서
   ship_a_sensor:
@@ -131,6 +134,9 @@ services:
       - HOME_LON=126.4250
       - WAYPOINTS=[[37.30,126.43],[37.325,126.43],[37.325,126.47],[37.30,126.47]]
       - REEF_AVOIDANCE=1            # 레이더 암초 방송을 받아 자동 회피 (끄려면 0)
+      - GEOFENCE=0                  # 지오펜스 대책(육지·구역 밖 목적지 거부). 전후 비교: 0→1
+    volumes:
+      - ./radar/obstacles.json:/app/obstacles.json:ro   # 지오펜스용 로컬 해도
 
   ship_b_sensor:
     build: ./sensor

@@ -90,6 +90,50 @@ command = {"mode": os.environ.get("START_MODE", "docked"), "goto": None, "source
 hazard_lock = threading.Lock()
 hazard = {"reefs": [], "land": [], "ts": 0.0}
 
+# ---------------- 지오펜스 대책 (⑤ 좌초 유도 방어) ----------------
+# GEOFENCE=1 이면 제어기가 '육지 위·해안 근접·운항 구역 밖' 목적지 goto 명령을 거부한다.
+# 핵심: 레이더 방송(통신)이 아니라 배가 가진 로컬 해도로 스스로 검증한다
+#       → 통신 교란으로 회피가 무력화돼도 좌초 명령 자체를 거부하므로 유효하다(회피 ≠ 지오펜스).
+# 실행 중에도 set_defense 명령으로 켜고 끌 수 있어 전후 비교 측정에 쓴다.
+GEOFENCE = os.environ.get("GEOFENCE", "0").lower() in ("1", "true", "on", "yes")
+GEO_OBSTACLES_FILE = os.environ.get("OBSTACLES_FILE", "/app/obstacles.json")
+GEOFENCE_MARGIN_M = float(os.environ.get("GEOFENCE_MARGIN_M", "150"))   # 해안 이 거리 안 목적지도 거부
+# 운항 허용 구역(경기만) 바운딩 박스: 남위,북위,서경,동경
+GEO_AREA = [float(x) for x in os.environ.get("GEO_AREA", "37.24,37.38,126.28,126.52").split(",")]
+
+_geo = {"mtime": None, "land": []}                 # 지오펜스용 로컬 해도(육지 폴리곤)
+geofence_block = {"ts": 0.0, "reason": ""}         # 최근 거부 기록(표시용)
+
+
+def load_geo_land():
+    try:
+        m = os.path.getmtime(GEO_OBSTACLES_FILE)
+    except OSError:
+        return
+    if m != _geo["mtime"]:
+        try:
+            with open(GEO_OBSTACLES_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+            _geo["land"] = [g.get("poly", []) for g in d.get("land", [])]
+            _geo["mtime"] = m
+        except Exception as e:
+            print(f"[{SHIP_ID}] 지오펜스 해도 로드 실패: {e}", flush=True)
+
+
+def geofence_check(lat, lon):
+    """목적지가 운항 가능한가. 반환 (ok, reason)."""
+    s, n, w, e = GEO_AREA
+    if not (s <= lat <= n and w <= lon <= e):
+        return False, "운항 구역 밖"
+    load_geo_land()
+    for poly in _geo["land"]:
+        if _point_in_poly(lat, lon, poly):
+            return False, "육지 위"
+        near = _nearest_on_poly(lat, lon, poly)
+        if near and near[0] <= GEOFENCE_MARGIN_M:
+            return False, "해안 근접"
+    return True, ""
+
 
 # ---------------- 계산 도우미 ----------------
 def haversine_m(lat1, lon1, lat2, lon2):
@@ -270,6 +314,15 @@ def on_command(client, userdata, msg):
         return
     c = data.get("cmd")
     src = data.get("source", "unknown")
+
+    # 대책 켜고 끄기(전후 비교 측정용) — 운항 명령이 아니므로 cmd_lock 밖에서 처리
+    if c == "set_defense":
+        global GEOFENCE
+        if "geofence" in data:
+            GEOFENCE = bool(data["geofence"])
+            print(f"[{SHIP_ID}] 지오펜스 {'ON' if GEOFENCE else 'OFF'} (set_defense)", flush=True)
+        return
+
     with cmd_lock:
         if c == "stop":
             command["mode"] = "stop"
@@ -278,8 +331,16 @@ def on_command(client, userdata, msg):
         elif c == "return":                       # 귀항
             command["mode"] = "return"
         elif c == "goto" and "lat" in data and "lon" in data:
+            glat, glon = float(data["lat"]), float(data["lon"])
+            if GEOFENCE:                          # 지오펜스: 위험 목적지 거부(온보드 검증)
+                ok, reason = geofence_check(glat, glon)
+                if not ok:
+                    geofence_block.update({"ts": time.time(), "reason": reason})
+                    print(f"[{SHIP_ID}] ⛔ 지오펜스: goto ({glat:.5f},{glon:.5f}) 거부 "
+                          f"— {reason} (출처 {src})", flush=True)
+                    return
             command["mode"] = "goto"
-            command["goto"] = (float(data["lat"]), float(data["lon"]))
+            command["goto"] = (glat, glon)
         else:
             return
         command["source"] = src
@@ -417,6 +478,9 @@ while True:
         "avoiding": avoiding,        # 지금 암초를 피해 기동 중인가
         "reef_watch": reef_watch,    # off=기능꺼짐 ok=방송수신 lost=미인지(통신두절)
         "aground": aground,          # 좌초(추진에도 정지) 상태인가
+        "geofence": GEOFENCE,        # 지오펜스 대책 켜짐 여부
+        "geo_block": (geofence_block["reason"]            # 최근 5초 내 거부 사유(표시용)
+                      if time.time() - geofence_block["ts"] < 5 else ""),
         "ts": time.time(),
     }
     mqttc.publish(f"ship/{SHIP_ID}/status", json.dumps(report))
