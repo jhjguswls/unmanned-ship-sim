@@ -31,6 +31,8 @@ import time
 import socket
 import threading
 import json
+import hmac
+import hashlib
 
 import pynmea2
 from pymodbus.client import ModbusTcpClient
@@ -103,6 +105,52 @@ GEO_AREA = [float(x) for x in os.environ.get("GEO_AREA", "37.24,37.38,126.28,126
 
 _geo = {"mtime": None, "land": []}                 # 지오펜스용 로컬 해도(육지 폴리곤)
 geofence_block = {"ts": 0.0, "reason": ""}         # 최근 거부 기록(표시용)
+
+
+# ---------------- 명령 서명 대책 (③ 원격 명령 주입 방어) ----------------
+# COMMAND_AUTH=1 이면 제어기가 ROC의 HMAC 서명이 붙은 명령만 수용한다.
+#   서명 없는/틀린/오래된(재전송) 명령은 거부 → 익명 위조 명령(③)을 막는다.
+#   ROC와 제어기가 공유 비밀키(COMMAND_KEY)로 HMAC-SHA256 서명을 맞춘다.
+#   실행 중에도 set_defense 로 켜고 끌 수 있어 전후 비교 측정에 쓴다.
+COMMAND_AUTH = os.environ.get("COMMAND_AUTH", "0").lower() in ("1", "true", "on", "yes")
+COMMAND_KEY = os.environ.get("COMMAND_KEY", "").encode()
+SIG_WINDOW_SEC = float(os.environ.get("SIG_WINDOW_SEC", "30"))   # 서명 유효시간(초, 재전송 방지)
+cmd_block = {"ts": 0.0, "reason": ""}                            # 최근 명령 거부 기록(표시용)
+_seen_nonces = set()
+
+
+def _command_canonical(ship_id, d):
+    """서명 대상 표준 문자열. ROC와 제어기가 동일하게 만든다."""
+    lat = "" if d.get("lat") is None else f"{float(d['lat']):.6f}"
+    lon = "" if d.get("lon") is None else f"{float(d['lon']):.6f}"
+    return "|".join([ship_id, str(d.get("cmd", "")), lat, lon,
+                     str(d.get("ts", "")), str(d.get("nonce", ""))])
+
+
+def verify_command(d):
+    """명령 서명 검증. 반환 (ok, reason)."""
+    if not COMMAND_AUTH:
+        return True, ""
+    if not COMMAND_KEY:
+        return True, ""                      # 키 미설정이면 검증 불가 → 통과(기능 꺼짐과 동일)
+    sig = d.get("sig")
+    if not sig:
+        return False, "서명 없음"
+    expect = hmac.new(COMMAND_KEY, _command_canonical(SHIP_ID, d).encode(),
+                      hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(str(sig), expect):
+        return False, "서명 불일치"
+    try:
+        if abs(time.time() - float(d.get("ts"))) > SIG_WINDOW_SEC:
+            return False, "만료(재전송 의심)"
+    except (TypeError, ValueError):
+        return False, "타임스탬프 없음"
+    nonce = d.get("nonce")
+    if nonce in _seen_nonces:
+        return False, "재전송(nonce 중복)"
+    if nonce:
+        _seen_nonces.add(nonce)
+    return True, ""
 
 
 def load_geo_land():
@@ -317,10 +365,20 @@ def on_command(client, userdata, msg):
 
     # 대책 켜고 끄기(전후 비교 측정용) — 운항 명령이 아니므로 cmd_lock 밖에서 처리
     if c == "set_defense":
-        global GEOFENCE
+        global GEOFENCE, COMMAND_AUTH
         if "geofence" in data:
             GEOFENCE = bool(data["geofence"])
             print(f"[{SHIP_ID}] 지오펜스 {'ON' if GEOFENCE else 'OFF'} (set_defense)", flush=True)
+        if "cmd_auth" in data:
+            COMMAND_AUTH = bool(data["cmd_auth"])
+            print(f"[{SHIP_ID}] 명령 서명 {'ON' if COMMAND_AUTH else 'OFF'} (set_defense)", flush=True)
+        return
+
+    # 명령 서명 검증(③ 원격 명령 주입 방어): 서명이 유효한 명령만 통과
+    ok_sig, why = verify_command(data)
+    if not ok_sig:
+        cmd_block.update({"ts": time.time(), "reason": why})
+        print(f"[{SHIP_ID}] ⛔ 명령 서명: {c} 거부 — {why} (출처 {src})", flush=True)
         return
 
     with cmd_lock:
@@ -508,6 +566,9 @@ while True:
         "geofence": GEOFENCE,        # 지오펜스 대책 켜짐 여부
         "geo_block": (geofence_block["reason"]            # 최근 5초 내 거부 사유(표시용)
                       if time.time() - geofence_block["ts"] < 5 else ""),
+        "cmd_auth": COMMAND_AUTH,    # 명령 서명 대책 켜짐 여부
+        "cmd_block": (cmd_block["reason"]                 # 최근 5초 내 명령 거부 사유(표시용)
+                      if time.time() - cmd_block["ts"] < 5 else ""),
         "failsafe": failsafe,        # [대책 ⑥] 통신두절 안전정지 중인가
         "ts": time.time(),
     }

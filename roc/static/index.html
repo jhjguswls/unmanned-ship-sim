@@ -210,10 +210,12 @@ function linkStatus(age) {
   return { cls: "bad", text: "통신 두절" };
 }
 
+const ROC_TOKEN = "__ROC_TOKEN__";   // [대책 ⑦] ROC가 주입하는 관제 로그인 토큰
+
 async function sendCommand(body) {
   try {
     const res = await fetch("/api/command", {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST", headers: { "Content-Type": "application/json", "X-ROC-Token": ROC_TOKEN },
       body: JSON.stringify(body) });
     const j = await res.json();
     if (!j.ok) log("명령 실패: " + (j.error || ""), "bad");
@@ -271,9 +273,11 @@ function render(list) {
         <div class="badges">
           ${s.grounded ? `<span class="pill blind">⚠ 좌초</span>` : ""}
           ${s.geo_block ? `<span class="pill deny">⛔ 명령 거부 · ${s.geo_block}</span>` : ""}
+          ${s.cmd_block ? `<span class="pill deny">⛔ 서명 거부 · ${s.cmd_block}</span>` : ""}
           ${s.avoiding ? `<span class="pill avoid">⚑ 암초 회피</span>` : ""}
           ${s.reef_watch === "lost" ? `<span class="pill blind">⚠ 암초 미인지</span>` : ""}
           ${s.geofence ? `<span class="pill geo">🛡 지오펜스</span>` : ""}
+          ${s.cmd_auth ? `<span class="pill geo">🔏 명령서명</span>` : ""}
           <span class="pill mode ${mode}">${MODE_TEXT[mode] || mode}${srcNote}</span>
           <span class="pill ${st.cls}">${st.text}</span>
         </div>
@@ -351,6 +355,9 @@ async function tick() {
     }
     if (ship.last && !ship.last.geo_block && s.geo_block) {
       log(`${s.ship_id} ⛔ 지오펜스 — 위험 목적지 명령 거부 (${s.geo_block})`, "warn");
+    }
+    if (ship.last && !ship.last.cmd_block && s.cmd_block) {
+      log(`${s.ship_id} ⛔ 명령 서명 — 위조 명령 거부 (${s.cmd_block})`, "warn");
     }
     const st = linkStatus(s.age).cls;
     if (st !== ship.status) {

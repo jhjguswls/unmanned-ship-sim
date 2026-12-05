@@ -26,6 +26,9 @@ services:
     environment:
       - BROKER_HOST=broker
       - BROKER_PORT=1883
+      - COMMAND_KEY=lab-shared-hmac-key-2026   # [대책 ③] 명령에 HMAC 서명을 붙이는 키(제어기와 동일)
+      - ROC_TOKEN=roc-operator-token-2026        # [대책 ⑦] 관제 API 토큰(관제 로그인)
+      - ROC_AUTH=0                            # 관제 로그인 대책. 전후 비교: 0→1
     volumes:
       - ./radar/obstacles.json:/app/obstacles.json:ro   # 레이더와 같은 암초·장애물 파일 공유
     ports:
@@ -83,6 +86,8 @@ services:
       - WAYPOINTS=[[37.33,126.33],[37.33,126.40],[37.29,126.40],[37.29,126.33]]
       - REEF_AVOIDANCE=1            # 레이더 암초 방송을 받아 자동 회피 (끄려면 0)
       - GEOFENCE=0                  # 지오펜스 대책(육지·구역 밖 목적지 거부). 전후 비교: 0→1
+      - COMMAND_AUTH=0              # 명령 서명 대책(위조 명령 거부). 전후 비교: 0→1
+      - COMMAND_KEY=lab-shared-hmac-key-2026   # ROC와 공유하는 HMAC 비밀키
     volumes:
       - ./radar/obstacles.json:/app/obstacles.json:ro   # 지오펜스용 로컬 해도
 
@@ -135,6 +140,8 @@ services:
       - WAYPOINTS=[[37.30,126.43],[37.325,126.43],[37.325,126.47],[37.30,126.47]]
       - REEF_AVOIDANCE=1            # 레이더 암초 방송을 받아 자동 회피 (끄려면 0)
       - GEOFENCE=0                  # 지오펜스 대책(육지·구역 밖 목적지 거부). 전후 비교: 0→1
+      - COMMAND_AUTH=0              # 명령 서명 대책(위조 명령 거부). 전후 비교: 0→1
+      - COMMAND_KEY=lab-shared-hmac-key-2026   # ROC와 공유하는 HMAC 비밀키
     volumes:
       - ./radar/obstacles.json:/app/obstacles.json:ro   # 지오펜스용 로컬 해도
 
@@ -171,6 +178,9 @@ services:
     container_name: attacker
     networks: [shipnet]
     profiles: [attack]
+    environment:
+      - COMMAND_KEY=lab-shared-hmac-key-2026   # 측정 편의: 정상(서명) 명령 통과 확인용(실제론 ROC만 보유)
+      - ROC_TOKEN=roc-operator-token-2026        # 측정 편의: 인증된 명령 통과 확인용(실제론 운항자만 보유)
 
 networks:
   shipnet:

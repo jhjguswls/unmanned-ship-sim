@@ -13,6 +13,9 @@ import json
 import time
 import math
 import threading
+import hmac
+import hashlib
+import uuid
 
 import paho.mqtt.client as mqtt
 from flask import Flask, jsonify, request, send_from_directory
@@ -39,6 +42,37 @@ BROKER2_PORT = int(os.environ.get("BROKER2_PORT", "1883"))
 GEOFENCE_KM = float(os.environ.get("GEOFENCE_KM", "0"))
 GEOFENCE_LAT = float(os.environ.get("GEOFENCE_LAT", "37.30"))
 GEOFENCE_LON = float(os.environ.get("GEOFENCE_LON", "126.38"))
+
+# [대책 ③ 원격 명령 주입] 명령 서명: ROC가 내리는 모든 명령에 HMAC-SHA256 서명을 붙인다.
+#   제어기는 COMMAND_KEY 가 맞는 서명만 수용(COMMAND_AUTH=1) → 익명 위조 명령을 거부.
+#   docker-compose 에서 ROC·제어기에 같은 COMMAND_KEY 를 준다. 키 없으면 서명 생략(기존 동작).
+COMMAND_KEY = os.environ.get("COMMAND_KEY", "").encode()
+
+# [대책 ⑦ 관제국 침해] 관제 로그인: /api/command 호출에 토큰 인증을 요구한다.
+#   ROC_AUTH=1 이면 유효한 X-ROC-Token 헤더가 없는 명령 호출을 401로 거부한다(1:N 무인증 호출 차단).
+#   정상 운항자 대시보드에는 ROC가 토큰을 심어주므로 그대로 동작한다.
+#   실행 중 토글은 /api/set_defense (실험 제어용, 전후 비교 측정) 로 한다.
+ROC_AUTH = os.environ.get("ROC_AUTH", "0").lower() in ("1", "true", "on", "yes")
+ROC_TOKEN = os.environ.get("ROC_TOKEN", "")
+
+
+def _command_canonical(ship_id, d):
+    """서명 대상 표준 문자열 — 제어기 verify_command 와 반드시 동일해야 한다."""
+    lat = "" if d.get("lat") is None else f"{float(d['lat']):.6f}"
+    lon = "" if d.get("lon") is None else f"{float(d['lon']):.6f}"
+    return "|".join([ship_id, str(d.get("cmd", "")), lat, lon,
+                     str(d.get("ts", "")), str(d.get("nonce", ""))])
+
+
+def sign_payload(ship_id, payload):
+    """payload 에 ts·nonce·sig 를 채워 서명한다(키 있을 때만)."""
+    if not COMMAND_KEY:
+        return payload
+    payload["ts"] = round(time.time(), 3)
+    payload["nonce"] = uuid.uuid4().hex
+    payload["sig"] = hmac.new(COMMAND_KEY, _command_canonical(ship_id, payload).encode(),
+                              hashlib.sha256).hexdigest()
+    return payload
 
 
 def _haversine_m(a, b, c, d):
@@ -148,7 +182,10 @@ start_publisher()
 
 @app.route("/")
 def index():
-    return send_from_directory(app.static_folder, "index.html")
+    # 관제 로그인: 로그인된 운항자 대시보드에 토큰을 심어 명령 헤더에 실어 보내게 한다
+    with open(os.path.join(app.static_folder, "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    return html.replace("__ROC_TOKEN__", ROC_TOKEN)
 
 
 @app.route("/api/state")
@@ -170,10 +207,28 @@ def api_obstacles():
     return jsonify(load_obstacles())
 
 
+@app.route("/api/set_defense", methods=["POST"])
+def api_set_defense():
+    """실험 제어(인증 없음): 관제 로그인 대책 ON/OFF 토글 — 전후 비교 측정용."""
+    global ROC_AUTH
+    data = request.get_json(force=True, silent=True) or {}
+    if "roc_auth" in data:
+        ROC_AUTH = bool(data["roc_auth"])
+        print(f"[roc] 관제 로그인 {'ON' if ROC_AUTH else 'OFF'} (set_defense)", flush=True)
+    return jsonify({"ok": True, "roc_auth": ROC_AUTH})
+
+
 @app.route("/api/command", methods=["POST"])
 def api_command():
     """화면 조종 패널 → MQTT 명령 발행. cmd: depart|return|goto|stop"""
     data = request.get_json(force=True, silent=True) or {}
+
+    # [대책 ⑦] 관제 로그인: 인증(토큰) 없는 명령 호출 거부 → 무인증 1:N 이탈 차단
+    if ROC_AUTH:
+        if not ROC_TOKEN or request.headers.get("X-ROC-Token", "") != ROC_TOKEN:
+            print(f"[roc] ⛔ 관제 로그인: 인증 없는 명령 거부 (ship {data.get('ship_id')})", flush=True)
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
+
     ship_id = data.get("ship_id", "ship_a")
     cmd = data.get("cmd")
     if cmd not in ("depart", "return", "goto", "stop", "resume"):
@@ -187,6 +242,7 @@ def api_command():
         except Exception:
             return jsonify({"ok": False, "error": "goto needs lat/lon"}), 400
 
+    sign_payload(ship_id, payload)          # [대책 ③] 명령 서명(키 있을 때)
     msg = json.dumps(payload)
     pub.publish(f"ship/{ship_id}/command", msg)
     if pub2 is not None:                       # [대책 ⑥ 망 분리] 양쪽 브로커로 발행
