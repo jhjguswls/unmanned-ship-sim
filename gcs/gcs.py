@@ -27,6 +27,8 @@ from flask import Flask, jsonify, send_from_directory
 
 BROKER_HOST = os.environ.get("BROKER_HOST", "broker")
 BROKER_PORT = int(os.environ.get("BROKER_PORT", "1883"))
+BROKER2_HOST = os.environ.get("BROKER2_HOST", "").strip()   # [대책 ⑥ 망 분리] 보조 브로커(있으면 같이 구독)
+BROKER2_PORT = int(os.environ.get("BROKER2_PORT", "1883"))
 PORT = int(os.environ.get("GCS_PORT", "8082"))
 GPS_THRESHOLD_M = float(os.environ.get("GPS_THRESHOLD_M", "150"))   # 이 거리 넘으면 '불일치'
 STALE_SEC = float(os.environ.get("STALE_SEC", "10"))               # 보고 두절 판정(초)
@@ -67,16 +69,16 @@ def on_connect(client, userdata, flags, reason_code, properties):
     print("[gcs] MQTT 연결 — ship/+/status 구독 (보고 위치)", flush=True)
 
 
-def mqtt_thread():
-    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="gcs")
+def mqtt_thread(host=BROKER_HOST, port=BROKER_PORT, tag=""):
+    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=("gcs" if not tag else "gcs2"))
     c.on_message = on_message
     c.on_connect = on_connect
     while True:
         try:
-            c.connect(BROKER_HOST, BROKER_PORT, 60)
+            c.connect(host, port, 60)
             c.loop_forever()
         except Exception as e:
-            print(f"[gcs] MQTT 재연결 대기: {e}", flush=True)
+            print(f"[gcs] MQTT{tag} 재연결 대기: {e}", flush=True)
             time.sleep(2)
 
 
@@ -190,6 +192,11 @@ def api_gcs():
 
 if __name__ == "__main__":
     threading.Thread(target=mqtt_thread, daemon=True).start()
+    if BROKER2_HOST:
+        threading.Thread(target=mqtt_thread,
+                         kwargs={"host": BROKER2_HOST, "port": BROKER2_PORT, "tag": "(broker2)"},
+                         daemon=True).start()
+        print(f"[gcs] [대책 ⑥ 망 분리] 보조 브로커 구독: {BROKER2_HOST}:{BROKER2_PORT}", flush=True)
     for pair in SHIP_PORTS.split(","):
         pair = pair.strip()
         if not pair:

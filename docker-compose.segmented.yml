@@ -1,0 +1,55 @@
+# [대책 ⑥ 통신 교란 — 망 분리 / 브로커 이중화]
+# -----------------------------------------------------------------------------
+# 목적 : 주 브로커(broker)가 교란·정지돼도, 보조 브로커(broker2)에 붙은 ship_b 는
+#        ROC·레이더·GCS 에서 계속 보인다 → ⑥ '영향 선박 수'가 2척 → 1척으로 감소.
+#        (roc/radar/gcs 는 BROKER2_HOST 가 있으면 두 브로커를 모두 구독하도록 패치됨.
+#         기본값은 비어 있어, 이 오버레이를 안 쓰면 단일 브로커 = 기존 동작.)
+#
+# 사용
+#   대책 OFF(전) : docker compose --profile ship_b up -d --build
+#   대책 ON (후) : docker compose -f docker-compose.yml -f docker-compose.segmented.yml --profile ship_b up -d --build
+#
+# ⑥ 전후 측정 (영향 선박 수)
+#   창1 : docker compose run --rm attacker python attacker/b_measure.py jam --external --seconds 45
+#   창2 : docker compose pause broker        # 10~15초 뒤
+#         docker compose unpause broker
+#   기대 : 전 = 영향 2척(ship_a, ship_b) / 후 = 영향 1척(ship_a 만; ship_b 는 broker2 로 생존)
+#
+# 참고 : 레이더의 암초 방송(nav/hazards)은 주 브로커로만 나가므로, 망 분리 중
+#        ship_b 의 암초 수신은 제한된다(⑤ 좌초유도 데모와 무관, 알려진 한계).
+# -----------------------------------------------------------------------------
+services:
+  # 보조 브로커 — ship_b 전용 통신 경로 (설정은 주 브로커와 동일)
+  broker2:
+    image: eclipse-mosquitto:2
+    container_name: broker2
+    networks: [shipnet]
+    volumes:
+      - ./roc/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  # ROC : 두 브로커를 모두 구독·발행 (어느 브로커의 배든 관제)
+  roc:
+    depends_on: [broker, broker2]
+    environment:
+      - BROKER2_HOST=broker2
+      - BROKER2_PORT=1883
+
+  # 레이더 : 두 브로커를 모두 구독 (ship_b 물표 유지)
+  radar:
+    depends_on: [broker, broker2]
+    environment:
+      - BROKER2_HOST=broker2
+      - BROKER2_PORT=1883
+
+  # 육상 GCS : 두 브로커를 모두 구독 (ship_b GPS 무결성 교차검증 유지)
+  gcs:
+    depends_on: [broker, broker2]
+    environment:
+      - BROKER2_HOST=broker2
+      - BROKER2_PORT=1883
+
+  # ship_b 를 보조 브로커로 이설 (주 브로커 교란에도 생존)
+  ship_b:
+    depends_on: [ship_b_sensor, ship_b_steering, broker2]
+    environment:
+      - BROKER_HOST=broker2

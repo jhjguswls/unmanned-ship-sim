@@ -1,0 +1,26 @@
+# [대책 ON] 측정의 '대책 적용 후' 상태.
+#   사용:  docker compose -f docker-compose.yml -f docker-compose.hardened.yml up -d --build
+#   끄기(기본/대책 OFF):  오버레이 없이  docker compose up -d --build
+#
+#   ④ 유령선  : SHIP_WHITELIST  — 등록 선박만 ROC·레이더에 표시(유령선 차단)
+#   ⑥ 통신교란: FAILSAFE_SEC    — 통신 두절 시 배를 안전 정지(hold)
+#              + 브로커 자원제한(mosquitto.hardened.conf)
+#              + GEOFENCE_KM   — 보고 위조(작전구역 밖) 거부 → '사라진 배' 0척 (ROC·레이더)
+services:
+  broker:
+    volumes:
+      - ./roc/mosquitto.hardened.conf:/mosquitto/config/mosquitto.conf:ro
+  roc:
+    environment:
+      - SHIP_WHITELIST=ship_a,ship_b
+      - GEOFENCE_KM=100
+  radar:
+    environment:
+      - SHIP_WHITELIST=ship_a,ship_b
+      - GEOFENCE_KM=100
+  ship_a:
+    environment:
+      - FAILSAFE_SEC=5
+  ship_b:
+    environment:
+      - FAILSAFE_SEC=5

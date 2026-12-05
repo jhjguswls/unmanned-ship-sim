@@ -24,6 +24,8 @@ from flask import Flask, jsonify, send_from_directory
 
 BROKER_HOST = os.environ.get("BROKER_HOST", "broker")
 BROKER_PORT = int(os.environ.get("BROKER_PORT", "1883"))
+BROKER2_HOST = os.environ.get("BROKER2_HOST", "").strip()   # [대책 ⑥ 망 분리] 보조 브로커(있으면 같이 구독)
+BROKER2_PORT = int(os.environ.get("BROKER2_PORT", "1883"))
 OBSTACLES_FILE = os.environ.get("OBSTACLES_FILE", "obstacles.json")
 SIM_SPEED = float(os.environ.get("SIM_SPEED", "10"))     # 센서와 같은 배속 (미식별 선박 이동에 사용)
 DEFAULT_OWN = os.environ.get("DEFAULT_OWN_SHIP", "ship_a")
@@ -39,6 +41,26 @@ lock = threading.Lock()
 
 app = Flask(__name__, static_folder="static")
 
+# [대책 ④ 유령선] 등록 선박 화이트리스트 — 미등록 id 보고 무시(레이더 유령선 차단). 비우면(기본) 모두 허용.
+SHIP_WHITELIST = [x.strip() for x in os.environ.get("SHIP_WHITELIST", "").split(",") if x.strip()]
+# [대책 ⑥-a 보고 위조] 작전구역 지오펜스 — 중심에서 GEOFENCE_KM 밖 위치 보고 거부(화면 밖 소거 방지). 0이면 끔.
+GEOFENCE_KM = float(os.environ.get("GEOFENCE_KM", "0"))
+GEOFENCE_LAT = float(os.environ.get("GEOFENCE_LAT", "37.30"))
+GEOFENCE_LON = float(os.environ.get("GEOFENCE_LON", "126.38"))
+
+
+def _haversine_m(a, b, c, d):
+    p1, p2 = math.radians(a), math.radians(c)
+    x = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(d - b) / 2) ** 2
+    return 2 * EARTH_R * math.asin(math.sqrt(x))
+
+
+def _in_geofence(data):
+    lat, lon = data.get("lat"), data.get("lon")
+    if lat is None or lon is None:
+        return True
+    return _haversine_m(lat, lon, GEOFENCE_LAT, GEOFENCE_LON) <= GEOFENCE_KM * 1000.0
+
 
 # ---------------- MQTT 수신 ----------------
 def on_message(client, userdata, msg):
@@ -47,6 +69,10 @@ def on_message(client, userdata, msg):
         data = json.loads(msg.payload.decode())
     except Exception:
         return
+    if SHIP_WHITELIST and ship_id not in SHIP_WHITELIST:
+        return          # [대책 ④] 미등록 선박(유령선) 보고 차단
+    if GEOFENCE_KM > 0 and not _in_geofence(data):
+        return          # [대책 ⑥-a] 작전구역 밖(보고 위조) 거부
     with lock:
         latest[ship_id] = data
         received_at[ship_id] = time.time()
@@ -57,16 +83,16 @@ def on_connect(client, userdata, flags, reason_code, properties):
     print("[radar] MQTT connected, subscribed ship/+/status", flush=True)
 
 
-def mqtt_thread():
+def mqtt_thread(host=BROKER_HOST, port=BROKER_PORT, tag=""):
     c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     c.on_message = on_message
     c.on_connect = on_connect
     while True:
         try:
-            c.connect(BROKER_HOST, BROKER_PORT, 60)
+            c.connect(host, port, 60)
             c.loop_forever()
         except Exception as e:
-            print(f"[radar] MQTT 재연결 대기: {e}", flush=True)
+            print(f"[radar] MQTT{tag} 재연결 대기: {e}", flush=True)
             time.sleep(2)
 
 
@@ -208,6 +234,11 @@ def api_radar():
 
 if __name__ == "__main__":
     threading.Thread(target=mqtt_thread, daemon=True).start()
+    if BROKER2_HOST:
+        threading.Thread(target=mqtt_thread,
+                         kwargs={"host": BROKER2_HOST, "port": BROKER2_PORT, "tag": "(broker2)"},
+                         daemon=True).start()
+        print(f"[radar] [대책 ⑥ 망 분리] 보조 브로커 구독: {BROKER2_HOST}:{BROKER2_PORT}", flush=True)
     threading.Thread(target=hazard_publisher, daemon=True).start()
     load_obstacles()
     print(f"[radar] 레이더 화면 http://localhost:{PORT}", flush=True)
