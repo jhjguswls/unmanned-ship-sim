@@ -287,7 +287,26 @@ def on_command(client, userdata, msg):
           flush=True)
 
 
+# [대책 ⑥ 통신 교란] 통신 두절 시 안전 상태(fail-safe).
+#   FAILSAFE_SEC 초 넘게 브로커 연결이 끊기면 배를 안전 정지(hold)시킨다. 0이면 끔(기본).
+#   docker-compose 에서  FAILSAFE_SEC=5  로 켠다.
+FAILSAFE_SEC = float(os.environ.get("FAILSAFE_SEC", "0"))
+comms_ok = True
+comms_lost_at = None
+
+
+def _on_disconnect(client, userdata, *args):
+    global comms_ok, comms_lost_at
+    if comms_ok:
+        comms_lost_at = time.time()
+        print(f"[{SHIP_ID}] ⚠ 브로커 연결 끊김 — fail-safe {FAILSAFE_SEC:g}s 감시", flush=True)
+    comms_ok = False
+
+
 def on_connect(client, userdata, flags, reason_code, properties):
+    global comms_ok, comms_lost_at
+    comms_ok = True
+    comms_lost_at = None
     topic = f"ship/{SHIP_ID}/command"
     client.subscribe(topic)
     client.subscribe(HAZARD_TOPIC)              # 레이더 암초 방송 구독
@@ -299,6 +318,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
 mqttc = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 mqttc.on_connect = on_connect
 mqttc.on_message = on_command
+mqttc.on_disconnect = _on_disconnect
 for _ in range(30):
     try:
         mqttc.connect(BROKER_HOST, BROKER_PORT, 60)
@@ -322,6 +342,10 @@ while True:
     time.sleep(TICK)
     if state["lat"] is None or state["heading"] is None:
         continue
+
+    # [대책 ⑥] 통신 두절이 FAILSAFE_SEC 넘게 이어지면 안전 정지(hold)
+    failsafe = (FAILSAFE_SEC > 0 and not comms_ok and comms_lost_at is not None
+                and (time.time() - comms_lost_at) > FAILSAFE_SEC)
 
     with cmd_lock:
         mode = command["mode"]
@@ -389,6 +413,9 @@ while True:
     if aground:
         avoiding = False                     # 좌초 상태에선 '암초 회피' 표시를 끈다
 
+    if failsafe:                 # [대책 ⑥] 안전 정지: 추진 끄고 타 중앙, 모드 표시
+        rudder, rpm, mode = 0, 0, "failsafe"
+
     # 조타 서버(Modbus)에 [타각, rpm] 쓰기
     try:
         if not modbus.connected:
@@ -417,6 +444,7 @@ while True:
         "avoiding": avoiding,        # 지금 암초를 피해 기동 중인가
         "reef_watch": reef_watch,    # off=기능꺼짐 ok=방송수신 lost=미인지(통신두절)
         "aground": aground,          # 좌초(추진에도 정지) 상태인가
+        "failsafe": failsafe,        # [대책 ⑥] 통신두절 안전정지 중인가
         "ts": time.time(),
     }
     mqttc.publish(f"ship/{SHIP_ID}/status", json.dumps(report))
